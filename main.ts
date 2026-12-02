@@ -1,26 +1,85 @@
 // Melody in Frame — "Your Melody" presentation image for SYMPHONY Prelude.
 //
-// V4 — the V3 scene re-rendered painterly: a fractal-noise nebula,
-// a low-res additive light layer for real bloom, glitter dust, radially
-// shaded note heads and a grain finish — same composition, soft light.
-// V3 — a flowing starry-night scene: the entrant's personal eight-note
-// Prelude melody (Melody No. 855, Prelude Pass tokenId 855, registered on
-// BNB Chain by 0xb1Cdb5ADE4ae7687155A21bEFCc28b850f6E072F) rides a golden
-// staff that sweeps upward across a deep-blue night sky, carried on
-// ribbons of blue and gold light, stars and sparkles. The melody is
-// publicly derivable from the wallet address:
+// V5 — a composite: the entrant's personal eight-note Prelude melody
+// (Melody No. 855, Prelude Pass tokenId 855, registered on BNB Chain by
+// 0xb1Cdb5ADE4ae7687155A21bEFCc28b850f6E072F) is drawn by this program
+// over a painterly starry-night backdrop (assets/melody-bg.png, shipped
+// in the repo): golden staves and ribbons of blue light swirl up the
+// right side of the frame while the left stays calm for the title block.
+// Our own clean five-line staff rises from the lower-left toward the
+// swirl, carrying the melody at true diatonic pitch:
 //   notes  D5 C4 A4 E4 E5 D5 G5 G4
 //   rhythm 0.5, 0.5, 1, 1, 1, 0.5, 1, 1 beats
-// and is drawn here at true diatonic pitch along the curved staff.
+// (publicly derivable from the wallet address).
 //
-// Pure Node stdlib: a small software rasterizer (3x supersampled) plus a
-// minimal PNG encoder over node:zlib. No dependencies, no network, fully
-// deterministic — the same bytes come out on every run.
+// Pure Node stdlib: the backdrop PNG is decoded in code (zlib inflate +
+// unfiltering), the scene is rasterized on a 3x-supersampled float
+// framebuffer, and the result is median-cut quantized to a 256-colour
+// palette PNG with Floyd–Steinberg dithering so the photographic
+// composite stays well under the size cap. No dependencies, no network,
+// fully deterministic — the same bytes come out on every run.
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+
+// ---------------------------------------------------------------------------
+// Minimal PNG decoder (8-bit truecolour RGB, non-interlaced — the exact
+// format of the shipped backdrop asset). IDAT is inflated with node:zlib;
+// scanlines are unfiltered (None/Sub/Up/Average/Paeth).
+// ---------------------------------------------------------------------------
+
+function decodePNG(buf: Buffer): { w: number; h: number; rgb: Uint8Array } {
+  if (buf.length < 8 || buf[0] !== 0x89 || buf[1] !== 0x50) {
+    throw new Error("backdrop: not a PNG");
+  }
+  let w = 0, h = 0;
+  const idats: Buffer[] = [];
+  let off = 8;
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString("ascii", off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === "IHDR") {
+      w = data.readUInt32BE(0);
+      h = data.readUInt32BE(4);
+      if (data[8] !== 8 || data[9] !== 2 || data[12] !== 0) {
+        throw new Error("backdrop: unsupported PNG format");
+      }
+    } else if (type === "IDAT") {
+      idats.push(Buffer.from(data));
+    }
+    off += 12 + len;
+    if (type === "IEND") break;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const BPP = 3, RB = w * 3;
+  const rgb = new Uint8Array(w * h * 3);
+  let prev: Uint8Array | null = null;
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (1 + RB)];
+    const row = raw.subarray(y * (1 + RB) + 1, (y + 1) * (1 + RB) + 1);
+    const out = rgb.subarray(y * RB, (y + 1) * RB);
+    for (let i = 0; i < RB; i++) {
+      const a = i >= BPP ? out[i - BPP] : 0;
+      const b = prev ? prev[i] : 0;
+      const c = prev && i >= BPP ? prev[i - BPP] : 0;
+      let v = row[i];
+      if (f === 1) v = (v + a) & 0xff;
+      else if (f === 2) v = (v + b) & 0xff;
+      else if (f === 3) v = (v + ((a + b) >> 1)) & 0xff;
+      else if (f === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        v = (v + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 0xff;
+      }
+      out[i] = v;
+    }
+    prev = out;
+  }
+  return { w, h, rgb };
+}
 
 // ---------------------------------------------------------------------------
 // Framebuffer (float RGB, supersampled)
@@ -288,20 +347,6 @@ function drawText(text: string, cx: number, baseY: number, capH: number, c: RGB,
   drawTextLeft(text, cx - textWidth(text, capH, lsPx) / 2, baseY, capH, c, weight, lsPx, shear);
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic RNG (mulberry32) — the star field is identical every run.
-// ---------------------------------------------------------------------------
-
-function mulberry32(seed: number): () => number {
-  let a = seed | 0;
-  return () => {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
 // Cubic bezier sampler + tangent.
 function cubic(p0: number[], p1: number[], p2: number[], p3: number[], n = 42): number[][] {
   const pts: number[][] = [];
@@ -324,11 +369,11 @@ function cubicTan(p0: number[], p1: number[], p2: number[], p3: number[], t: num
 }
 
 // ---------------------------------------------------------------------------
-// Light layer — a low-res ADDITIVE buffer. Glow sources (ribbons, staff,
-// note halos, title bloom, sparkles) are painted into it at 256x256; at
+// Light layer — a low-res ADDITIVE buffer. Glow sources (staff, note
+// halos, title bloom, sparkles) are painted into it at 256x256; at
 // composite time it is upscaled bilinearly and added over the base. The
-// upscale IS the blur, so every light in the scene diffuses softly with
-// no hard edge — the core of the painterly look.
+// upscale IS the blur, so the drawn light diffuses softly with no hard
+// edge over the painterly backdrop.
 // ---------------------------------------------------------------------------
 
 const LW = 256, LH = 256;
@@ -400,62 +445,6 @@ function sampleLight(x: number, y: number): RGB {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Fractal value noise — seeded, baked once into a 256x256 texture
-// (4 octaves of value noise, smoothstep-interpolated) and sampled
-// bilinearly. Textured cosmic clouds at negligible render cost.
-// ---------------------------------------------------------------------------
-
-const NW = 256;
-const noiseTex = new Float32Array(NW * NW);
-{
-  const nrand = mulberry32(20261202);
-  const grids: { g: Float32Array; n: number }[] = [];
-  for (const n of [8, 16, 32, 64]) {
-    const g = new Float32Array((n + 1) * (n + 1));
-    for (let i = 0; i < g.length; i++) g[i] = nrand();
-    grids.push({ g, n });
-  }
-  const sampleGrid = (g: Float32Array, n: number, u: number, v: number): number => {
-    const x = u * n, y = v * n;
-    const x0 = Math.floor(x), y0 = Math.floor(y);
-    const fx = x - x0, fy = y - y0;
-    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
-    const idx = (xx: number, yy: number): number => g[yy * (n + 1) + xx];
-    return idx(x0, y0) * (1 - sx) * (1 - sy) + idx(x0 + 1, y0) * sx * (1 - sy) +
-           idx(x0, y0 + 1) * (1 - sx) * sy + idx(x0 + 1, y0 + 1) * sx * sy;
-  };
-  const amps = [0.52, 0.28, 0.13, 0.05];
-  for (let y = 0; y < NW; y++) {
-    for (let x = 0; x < NW; x++) {
-      let v = 0;
-      for (let o = 0; o < grids.length; o++) {
-        v += amps[o] * sampleGrid(grids[o].g, grids[o].n, x / NW, y / NW);
-      }
-      noiseTex[y * NW + x] = v;
-    }
-  }
-}
-
-// Bilinear sample of the noise texture; x,y in final-image coords, the
-// texture spans the frame once.
-function sampleNoise(x: number, y: number): number {
-  const fx = (x / W) * NW - 0.5, fy = (y / H) * NW - 0.5;
-  const x0 = Math.floor(fx), y0 = Math.floor(fy);
-  const tx = fx - x0, ty = fy - y0;
-  const at = (xx: number, yy: number): number =>
-    noiseTex[Math.min(NW - 1, Math.max(0, yy)) * NW + Math.min(NW - 1, Math.max(0, xx))];
-  return at(x0, y0) * (1 - tx) * (1 - ty) + at(x0 + 1, y0) * tx * (1 - ty) +
-         at(x0, y0 + 1) * (1 - tx) * ty + at(x0 + 1, y0 + 1) * tx * ty;
-}
-
-// Deterministic per-pixel hash for the finishing grain.
-function hash2(x: number, y: number): number {
-  let h = (x * 374761393 + y * 668265263) | 0;
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-}
-
 // Polyline whose stroke width tapers linearly from w0 to w1.
 function taperedPolyline(pts: number[][], w0: number, w1: number, c: RGB): void {
   const n = pts.length - 1;
@@ -467,120 +456,6 @@ function taperedPolyline(pts: number[][], w0: number, w1: number, c: RGB): void 
 function shifted(pts: number[][], dy: number): number[][] {
   return pts.map((p) => [p[0], p[1] + dy]);
 }
-
-// ---------------------------------------------------------------------------
-// Scene
-// ---------------------------------------------------------------------------
-
-const GOLD: RGB = [216, 180, 90];
-const GOLD_HI: RGB = [255, 216, 120];
-const GOLD_DIM: RGB = [196, 178, 132];
-const IVORY: RGB = [244, 237, 218];
-const LINE: RGB = [232, 199, 110];    // staff lines: bright gold
-const STEMC: RGB = [240, 214, 150];   // stems / beam / flag
-const HEAD: RGB = [243, 199, 94];     // melody note heads
-const HEAD_HI: RGB = [255, 230, 158]; // lit inner head
-
-// --- Background: deep navy-black gradient, a fractal-noise nebula -------
-// The nebula is baked once at final resolution (cloud density from the
-// fbm field, hue drifting between deep blue, teal and violet on a second,
-// larger-scale sample of the same field), then blitted to the
-// supersampled framebuffer — textured cosmic clouds, not flat fills.
-{
-  const TOP: RGB = [7, 11, 28], BOT: RGB = [3, 5, 15];
-  const TINT_A: RGB = [26, 64, 150];  // deep blue cloud
-  const TINT_B: RGB = [14, 92, 118];  // teal
-  const TINT_C: RGB = [72, 42, 128];  // violet
-  // Baked at half resolution and upscaled bilinearly into the
-  // framebuffer: softer clouds, and far kinder to the PNG size cap.
-  const NB = 512;
-  const neb = new Float32Array(NB * NB * 3);
-  for (let y = 0; y < NB; y++) {
-    const fy = y * (H / NB);
-    const vt = Math.pow(fy / (H - 1), 1.1);
-    for (let x = 0; x < NB; x++) {
-      const fx = x * (W / NB);
-      const d = Math.hypot(fx - 512, fy - 512) / 724;
-      const vig = 1 - 0.28 * d * d;
-      let r = TOP[0] + (BOT[0] - TOP[0]) * vt;
-      let g = TOP[1] + (BOT[1] - TOP[1]) * vt;
-      let b = TOP[2] + (BOT[2] - TOP[2]) * vt;
-      const n1 = sampleNoise(fx, fy);
-      const n2 = sampleNoise(fx * 0.5 + 256, fy * 0.5 + 256);
-      const cloud = Math.max(0, n1 - 0.36) * 1.8;
-      const hue = clamp01((n2 - 0.30) * 2.0);
-      let tr = TINT_A[0] + (TINT_B[0] - TINT_A[0]) * hue;
-      let tg = TINT_A[1] + (TINT_B[1] - TINT_A[1]) * hue;
-      let tb = TINT_A[2] + (TINT_B[2] - TINT_A[2]) * hue;
-      const vio = clamp01((n1 - 0.52) * 2.4) * 0.45;
-      tr += (TINT_C[0] - tr) * vio;
-      tg += (TINT_C[1] - tg) * vio;
-      tb += (TINT_C[2] - tb) * vio;
-      const cs = cloud * 0.52;
-      r += tr * cs; g += tg * cs; b += tb * cs;
-      const i = (y * NB + x) * 3;
-      neb[i] = r * vig; neb[i + 1] = g * vig; neb[i + 2] = b * vig;
-    }
-  }
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      const gx = (x / W) * NB - 0.5, gy = (y / H) * NB - 0.5;
-      const x0 = Math.floor(gx), y0 = Math.floor(gy);
-      const tx = gx - x0, ty = gy - y0;
-      const at = (xx: number, yy: number, k: number): number =>
-        neb[(Math.min(NB - 1, Math.max(0, yy)) * NB + Math.min(NB - 1, Math.max(0, xx))) * 3 + k];
-      for (let dy = 0; dy < SS; dy++) {
-        for (let dx = 0; dx < SS; dx++) {
-          const i = ((y * SS + dy) * SW + (x * SS + dx)) * 3;
-          for (let k = 0; k < 3; k++) {
-            fb[i + k] = at(x0, y0, k) * (1 - tx) * (1 - ty) + at(x0 + 1, y0, k) * tx * (1 - ty) +
-                        at(x0, y0 + 1, k) * (1 - tx) * ty + at(x0 + 1, y0 + 1, k) * tx * ty;
-          }
-        }
-      }
-    }
-  }
-}
-
-// --- Nebula glow patches ---------------------------------------------------
-softDisc(240, 815, 330, [26, 60, 140], 0.15);
-softDisc(835, 195, 285, [30, 52, 132], 0.12);
-softDisc(560, 570, 370, [15, 33, 96], 0.10);
-softDisc(105, 175, 230, [18, 38, 105], 0.08);
-softDisc(950, 880, 260, [24, 44, 115], 0.09);
-
-// --- The staff curve (defined early: star placement avoids its band) -----
-const SC0 = [46, 642], SC1 = [350, 664], SC2 = [620, 420], SC3 = [978, 298];
-const STEP = 16; // px per diatonic step along the staff normal
-const staffAt = (t: number, d: number): number[] => {
-  const p = cubicAt(SC0, SC1, SC2, SC3, t);
-  const tg = cubicTan(SC0, SC1, SC2, SC3, t);
-  const off = (d - 6) * STEP;
-  return [p[0] + tg[1] * off, p[1] - tg[0] * off]; // normal (ty, -tx) points up
-};
-const staffCenterY = (x: number): number => {
-  let best = 0, bd = Infinity;
-  for (let k = 0; k <= 200; k++) {
-    const p = cubicAt(SC0, SC1, SC2, SC3, k / 200);
-    const dd = Math.abs(p[0] - x);
-    if (dd < bd) { bd = dd; best = p[1]; }
-  }
-  return best;
-};
-
-// --- Star field -------------------------------------------------------------
-const rand = mulberry32(855);
-const STAR_TINTS: RGB[] = [[255, 255, 255], [190, 215, 255], [255, 230, 170], [170, 235, 255]];
-for (let i = 0; i < 250; i++) {
-  const x = rand() * W, y = rand() * H;
-  const r = 0.7 + rand() * 1.3;
-  const c = STAR_TINTS[Math.floor(rand() * STAR_TINTS.length)];
-  let a = 0.25 + rand() * 0.6;
-  if (x < 810 && y < 355) a *= 0.5; // keep the title block calm
-  alphaScale = a;
-  disc(x, y, r, c);
-}
-alphaScale = 1;
 
 // Four-point starburst: two thin diamonds + a bright core + a soft halo.
 function starburst(cx: number, cy: number, r: number, c: RGB, a: number): void {
@@ -595,116 +470,77 @@ function starburst(cx: number, cy: number, r: number, c: RGB, a: number): void {
   disc(cx, cy, r * 0.16, [255, 255, 255]);
   alphaScale = 1;
 }
+
+// ---------------------------------------------------------------------------
+// Scene
+// ---------------------------------------------------------------------------
+
+const GOLD: RGB = [216, 180, 90];
+const GOLD_HI: RGB = [255, 216, 120];
+const GOLD_DIM: RGB = [196, 178, 132];
+const IVORY: RGB = [244, 237, 218];
+const LINE: RGB = [232, 199, 110];    // staff lines: bright gold
+const STEMC: RGB = [240, 214, 150];   // stems / beam / flag
+const HEAD_HI: RGB = [255, 230, 158]; // lit inner head
+const INK: RGB = [2, 4, 10];          // near-black for washes and halos
+
+// --- Backdrop: seed the framebuffer from the shipped painterly art ------
+// The asset is resolved relative to main.ts (never the cwd), decoded in
+// code, and blitted nearest-sampled into the supersampled framebuffer.
 {
-  let placed = 0, guard = 0;
-  while (placed < 12 && guard++ < 300) {
-    const x = 30 + rand() * (W - 60), y = 30 + rand() * (H - 60);
-    if (x < 820 && y < 360) continue;                    // title block
-    const cy = staffCenterY(x);
-    if (y > cy - 118 && y < cy + 215) continue;          // staff + name band
-    if (y > 925) continue;                               // footer
-    const c = STAR_TINTS[Math.floor(rand() * STAR_TINTS.length)];
-    starburst(x, y, 9 + rand() * 15, c, 0.5 + rand() * 0.4);
-    placed++;
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const bg = decodePNG(fs.readFileSync(path.join(here, "assets", "melody-bg.png")));
+  for (let y = 0; y < H; y++) {
+    const sy = Math.min(bg.h - 1, Math.floor((y * bg.h) / H));
+    for (let x = 0; x < W; x++) {
+      const sx = Math.min(bg.w - 1, Math.floor((x * bg.w) / W));
+      const si = (sy * bg.w + sx) * 3;
+      const r = bg.rgb[si], g = bg.rgb[si + 1], b = bg.rgb[si + 2];
+      for (let dy = 0; dy < SS; dy++) {
+        for (let dx = 0; dx < SS; dx++) {
+          const i = ((y * SS + dy) * SW + (x * SS + dx)) * 3;
+          fb[i] = r; fb[i + 1] = g; fb[i + 2] = b;
+        }
+      }
+    }
   }
 }
 
-// --- Ribbons of light --------------------------------------------------------
-// Layered translucent bezier strokes: wide faint washes under a bright core.
-function ribbon(p0: number[], p1: number[], p2: number[], p3: number[],
-                layers: [number, number, RGB][]): void {
-  const pts = cubic(p0, p1, p2, p3, 110);
-  // Painterly bloom: the ribbon radiates into the light layer, wide and
-  // soft, so its light spills and diffuses instead of ending at an edge.
-  const glowC = layers[layers.length - 1][2];
-  lPolyline(pts, 120, glowC, 0.05);
-  lPolyline(pts, 52, glowC, 0.085);
-  for (const [w, a, c] of layers) {
-    alphaScale = a;
-    polyline(pts, w, c);
-  }
-  alphaScale = 1;
-  // Stardust sprinkled along the ribbon's path.
-  for (let i = 0; i < 42; i++) {
-    const p = cubicAt(p0, p1, p2, p3, rand());
-    alphaScale = 0.14 + rand() * 0.3;
-    disc(p[0] + (rand() - 0.5) * 46, p[1] + (rand() - 0.5) * 46, 0.9 + rand() * 1.5,
-         [210, 228, 255]);
-  }
-  alphaScale = 1;
-  // Glitter dust: hundreds of tiny soft specks hugging the ribbon — the
-  // reference's sparkle texture. Most live in the base as faint radial
-  // specks; a few feed the light layer so they bloom.
-  const GLIT: RGB[] = [[255, 226, 150], [170, 235, 255], [255, 255, 255], [255, 205, 110]];
-  for (let i = 0; i < 110; i++) {
-    const p = cubicAt(p0, p1, p2, p3, rand());
-    const gx = p[0] + (rand() - 0.5) * 64, gy = p[1] + (rand() - 0.5) * 64;
-    const c = GLIT[Math.floor(rand() * GLIT.length)];
-    softDisc(gx, gy, 1.1 + rand() * 2.1, c, 0.10 + rand() * 0.26);
-    if (i % 5 === 0) lSoftDisc(gx, gy, 7 + rand() * 8, c, 0.16);
-  }
-}
-// Blue ribbon: sweeps from the lower left, rising behind the staff to the
-// upper right — routed low through the middle so it stays clear of the
-// note-name band hanging under the staff.
-ribbon([-60, 850], [250, 1020], [715, 300], [1084, 330], [
-  [52, 0.045, [70, 130, 240]],
-  [34, 0.06, [80, 150, 255]],
-  [18, 0.09, [110, 180, 255]],
-  [7, 0.16, [165, 212, 255]],
-]);
-// Gold ribbon: drifts along the bottom and curls up the right side.
-ribbon([-60, 1010], [380, 760], [700, 1084], [1084, 560], [
-  [44, 0.04, [200, 150, 60]],
-  [26, 0.055, [220, 175, 80]],
-  [13, 0.08, [240, 200, 110]],
-  [5, 0.14, [255, 226, 150]],
-]);
+// --- Feathered dark wash over the title zone ------------------------------
+// Overlapping soft near-black stamps calm the art's upper staff lines so
+// the title type stays crisp; the (1-d)^2 falloff feathers every edge.
+softDisc(185, 108, 175, INK, 0.34);
+softDisc(205, 212, 190, INK, 0.34);
+softDisc(225, 305, 200, INK, 0.36);
+softDisc(430, 205, 155, INK, 0.20);
+softDisc(455, 300, 150, INK, 0.20);
+softDisc(520, 298, 125, INK, 0.30);
+softDisc(592, 288, 95, INK, 0.28);
 
-// --- Decorative mini notes (smaller and dimmer than the melody) -------------
-function miniNote(x: number, y: number, s: number, a: number): void {
-  lSoftDisc(x + 6 * s, y - 28 * s, 54 * s, GOLD, 0.10 * a);
-  alphaScale = a;
-  ellipse(x, y, 15 * s, 10.5 * s, -18, GOLD);
-  seg(x + 13.5 * s, y - 2 * s, x + 13.5 * s, y - 66 * s, 3 * s, GOLD);
+// --- The staff curve -------------------------------------------------------
+// One gentle rising cubic: flat in the calm lower-left, climbing toward
+// the lower-left edge of the backdrop's swirl.
+const SC0 = [52, 742], SC1 = [250, 742], SC2 = [450, 648], SC3 = [660, 566];
+const STEP = 15; // px per diatonic step along the staff normal
+const staffAt = (t: number, d: number): number[] => {
+  const p = cubicAt(SC0, SC1, SC2, SC3, t);
+  const tg = cubicTan(SC0, SC1, SC2, SC3, t);
+  const off = (d - 6) * STEP;
+  return [p[0] + tg[1] * off, p[1] - tg[0] * off]; // normal (ty, -tx) points up
+};
+
+// --- Calm band under the staff ----------------------------------------------
+// A thick, faint dark stroke along the staff's centre line so the gold
+// lines and the names below sit on a quiet ribbon of shadow.
+{
+  const pts: number[][] = [];
+  for (let k = 0; k <= 48; k++) pts.push(staffAt(k / 48, 6));
+  alphaScale = 0.16;
+  polyline(pts, 170, INK);
   alphaScale = 1;
 }
-miniNote(648, 88, 0.62, 0.55);
-miniNote(752, 58, 0.48, 0.42);
-miniNote(520, 96, 0.44, 0.38);
-miniNote(185, 872, 0.56, 0.5);
-miniNote(300, 918, 0.5, 0.42);
-miniNote(770, 898, 0.6, 0.5);
-miniNote(892, 782, 0.55, 0.5);
 
-// --- Treble clefs -------------------------------------------------------------
-// One elegant clef shape (bezier body + spiral heart), drawn at any
-// centre/scale via an affine map of its local coordinates.
-function drawClef(cx: number, cy: number, s: number, c: RGB, a: number): void {
-  const M = (p: number[]): number[] => [cx + p[0] * s, cy + p[1] * s];
-  const body: number[][] = [
-    ...cubic([-11, 122], [-53, 94], [-51, 50], [-23, 26], 26),
-    ...cubic([-23, 26], [25, -8], [61, -14], [57, -50], 26),
-    ...cubic([57, -50], [53, -82], [1, -96], [-29, -78], 26),
-    ...cubic([-29, -78], [-61, -60], [-51, -18], [-17, -6], 26),
-    ...cubic([-17, -6], [25, 0], [29, -44], [13, -88], 26),
-    ...cubic([13, -88], [5, -112], [17, -122], [33, -116], 26),
-  ].map(M);
-  const spiral: number[][] = [];
-  for (let k = 0; k <= 90; k++) {
-    const t = k / 90, ang = t * Math.PI * 3.4 + 0.6, r = 58 * (1 - t) + 6;
-    spiral.push(M([-7 + Math.cos(ang) * r, 14 + Math.sin(ang) * r * 0.92]));
-  }
-  lSoftDisc(cx, cy, 155 * s, c, 0.15 * a);
-  alphaScale = a;
-  polyline(body, 9 * s, c);
-  polyline(spiral, 7 * s, c);
-  alphaScale = 1;
-}
-drawClef(858, 148, 0.62, GOLD, 0.4);   // the larger one, upper right
-drawClef(880, 878, 0.4, GOLD, 0.26);   // a smaller echo, lower right
-
-// --- The main staff: five gold lines on the sweeping curve -------------------
+// --- The main staff: five gold lines on the rising curve --------------------
 for (const d of [2, 4, 6, 8, 10]) {
   const pts: number[][] = [];
   for (let k = 0; k <= 140; k++) pts.push(staffAt(k / 140, d));
@@ -714,18 +550,6 @@ for (const d of [2, 4, 6, 8, 10]) {
   taperedPolyline(shifted(pts, 1.2), 3.4, 2.6, [172, 130, 52]);
   taperedPolyline(shifted(pts, -0.7), 2.6, 2.0, LINE);
   taperedPolyline(pts, 1.1, 0.9, [255, 226, 150]);
-}
-// Glitter dust drifting around the staff band.
-{
-  const GLIT: RGB[] = [[255, 226, 150], [170, 235, 255], [255, 255, 255], [255, 205, 110]];
-  for (let i = 0; i < 120; i++) {
-    const t = rand();
-    const p = staffAt(t, 6 + (rand() - 0.5) * 11);
-    const gx = p[0] + (rand() - 0.5) * 30, gy = p[1] + (rand() - 0.5) * 30;
-    const c = GLIT[Math.floor(rand() * GLIT.length)];
-    softDisc(gx, gy, 1.0 + rand() * 2.0, c, 0.09 + rand() * 0.24);
-    if (i % 6 === 0) lSoftDisc(gx, gy, 6 + rand() * 8, c, 0.15);
-  }
 }
 // Barlines: single at the start, thin + thick at the end (along the normal).
 {
@@ -748,7 +572,18 @@ const NOTES: { name: string; d: number; beats: number }[] = [
   { name: "G5", d: 11, beats: 1 },
   { name: "G4", d: 4, beats: 1 },
 ];
-const noteT = (i: number): number => 0.06 + i * (0.88 / 7);
+// Note positions: the t values are solved so the heads land at even x
+// intervals — the cubic's x accelerates along its length, so even t
+// steps would bunch the left-hand notes (and their names) together.
+const noteT = (i: number): number => {
+  const target = 100 + i * 78;
+  let lo = 0, hi = 1;
+  for (let k = 0; k < 40; k++) {
+    const mid = (lo + hi) / 2;
+    if (cubicAt(SC0, SC1, SC2, SC3, mid)[0] < target) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+};
 const HEAD_RX = 17, HEAD_RY = 12;
 const STEM_OFF = 15.5, STEM_LEN = 112;
 const stemUp = [true, true, true, true, false, false, false, true];
@@ -839,57 +674,74 @@ starburst(heads[4][0] - 38, heads[4][1] - 30, 10, [190, 225, 255], 0.7);
 starburst(heads[6][0] + 26, heads[6][1] - 32, 12, GOLD_HI, 0.75);
 
 // Note names directly beneath each note (horizontal), with the beat value
-// in small gold under each name.
+// in small gold under each name. Centres are de-collided left-to-right so
+// neighbouring names can never touch, however the curve spaces the heads.
+const nameCX: number[] = [];
 for (let i = 0; i < NOTES.length; i++) {
-  const cx = heads[i][0];
+  let cx = heads[i][0];
+  if (i > 0) {
+    const wPrev = textWidth(NOTES[i - 1].name, 38, 0);
+    const wCur = textWidth(NOTES[i].name, 38, 0);
+    cx = Math.max(cx, nameCX[i - 1] + (wPrev + wCur) / 2 + 10);
+  }
+  nameCX.push(cx);
+}
+for (let i = 0; i < NOTES.length; i++) {
+  const cx = nameCX[i];
   const baseY = cubicAt(SC0, SC1, SC2, SC3, noteT(i))[1] + 162;
-  // A soft dark halo behind the words keeps them crisp over the ribbons.
-  softDisc(cx, baseY + 2, 58, [2, 4, 10], 0.45);
+  // A soft dark halo behind the words keeps them crisp over the art.
+  softDisc(cx, baseY + 2, 58, INK, 0.45);
   drawText(NOTES[i].name, cx, baseY, 38, IVORY, 1.25);
   alphaScale = 0.9;
   drawText(NOTES[i].beats === 0.5 ? "0.5" : "1", cx, baseY + 38, 19, GOLD, 1.15);
   alphaScale = 1;
 }
 
-// --- Title block (calm upper-left) --------------------------------------------
-const TX = 68;
+// --- Title block (calm upper-left, over the feathered wash) ------------------
+const TX = 64;
 // Bloom behind the title block lives in the light layer — the letter
 // cores drawn below stay perfectly crisp.
 lSoftDisc(TX + 215, 185, 205, [150, 175, 255], 0.09);
-lSoftDisc(TX + 195, 298, 195, [255, 196, 92], 0.20);
-lSoftDisc(TX + 195, 298, 95, [255, 205, 100], 0.22);
-drawTextLeft("SYMPHONY", TX, 104, 33, GOLD, 1.1, 15);
+lSoftDisc(TX + 195, 292, 195, [255, 196, 92], 0.20);
+lSoftDisc(TX + 195, 292, 95, [255, 205, 100], 0.22);
+drawTextLeft("SYMPHONY", TX, 118, 30, GOLD, 1.1, 13);
 // "Your Melody": a whisper of cool glow behind the crisp ivory core.
 alphaScale = 0.12;
-drawTextLeft("Your Melody", TX, 208, 78, [200, 215, 255], 2.6);
+drawTextLeft("Your Melody", TX, 222, 60, [200, 215, 255], 2.6);
 alphaScale = 1;
-drawTextLeft("Your Melody", TX, 208, 78, IVORY, 1.35);
+drawTextLeft("Your Melody", TX, 222, 60, IVORY, 1.35);
 // "Melody No. 855": the biggest gold element — soft halo, crisp core.
 alphaScale = 0.13;
-drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 3.4);
+drawTextLeft("Melody No. 855", TX, 318, 47, GOLD_HI, 3.4);
 alphaScale = 0.2;
-drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 2.2);
+drawTextLeft("Melody No. 855", TX, 318, 47, GOLD_HI, 2.2);
 alphaScale = 1;
-drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 1.45);
+drawTextLeft("Melody No. 855", TX, 318, 47, GOLD_HI, 1.45);
 // A thin gold flourish underline, rising gently like the staff.
 {
-  const w = textWidth("Melody No. 855", 57, 0);
-  const fl = cubic([TX + 2, 338], [TX + w * 0.35, 340], [TX + w * 0.7, 333], [TX + w * 0.94, 328], 40);
+  const w = textWidth("Melody No. 855", 47, 0);
+  const fl = cubic([TX + 2, 340], [TX + w * 0.35, 342], [TX + w * 0.7, 335], [TX + w * 0.94, 330], 40);
   polyline(fl, 2.2, GOLD);
   const e = fl[fl.length - 1];
   fillPoly([[e[0] + 12, e[1] - 5], [e[0] + 17, e[1]], [e[0] + 12, e[1] + 5], [e[0] + 7, e[1]]], GOLD);
 }
 
 // --- Footer ---------------------------------------------------------------------
+// A feathered dark band behind the bottom text zone (the art's own
+// golden staff sweeps the bottom edge), then a small diamond divider
+// and the credit line.
+for (const [fy, pk] of [[918, 0.30], [940, 0.42], [962, 0.42]] as const) {
+  for (let hx = 110; hx <= 790; hx += 55) softDisc(hx, fy, 62, INK, pk);
+}
 alphaScale = 0.8;
-seg(392, 918, 492, 918, 1.6, GOLD_DIM);
-seg(532, 918, 632, 918, 1.6, GOLD_DIM);
-fillPoly([[512, 911], [519, 918], [512, 925], [505, 918]], GOLD_DIM);
+seg(392, 926, 492, 926, 1.6, GOLD_DIM);
+seg(532, 926, 632, 926, 1.6, GOLD_DIM);
+fillPoly([[512, 919], [519, 926], [512, 933], [505, 926]], GOLD_DIM);
 alphaScale = 1;
-drawText("Prelude Pass No. 855 · 0xb1Cd…072F · BNB Chain", 512, 964, 20, GOLD_DIM, 1.05);
+drawText("Prelude Pass No. 855 · 0xb1Cd…072F · BNB Chain", 512, 966, 20, GOLD_DIM, 1.05);
 
 // ---------------------------------------------------------------------------
-// Downscale 3x3 and encode PNG (deterministic: fixed filter, zlib level 9)
+// Downscale 3x3 and composite the additive light layer
 // ---------------------------------------------------------------------------
 
 const img = Buffer.alloc(H * W * 3);
@@ -910,15 +762,8 @@ for (let y = 0; y < H; y++) {
     r += li[0] * 0.85; g += li[1] * 0.85; b += li[2] * 0.85;
     // Gentle final vignette.
     const d = Math.hypot(x - 512, y - 512) / 724;
-    const vig = 1 - 0.13 * d * d;
+    const vig = 1 - 0.10 * d * d;
     r *= vig; g *= vig; b *= vig;
-    // Posterize a hair (3-level steps): invisible on this dark, grainy
-    // finish, but it keeps the PNG comfortably under its size cap.
-    r = Math.round(r / 3) * 3; g = Math.round(g / 3) * 3; b = Math.round(b / 3) * 3;
-    // A whisper of deterministic fine grain to break digital flatness.
-    // (Kept very fine: coarse grain makes the PNG balloon past its cap.)
-    const gr = (hash2(x, y) - 0.5) * 1.8;
-    r += gr; g += gr; b += gr;
     const o = rowOff + x * 3;
     img[o] = Math.min(255, Math.max(0, Math.round(r)));
     img[o + 1] = Math.min(255, Math.max(0, Math.round(g)));
@@ -926,16 +771,133 @@ for (let y = 0; y < H; y++) {
   }
 }
 
-// Per-row adaptive PNG filtering (Sub/Up/Average/Paeth, scored by the
-// sum of absolute signed residuals): lossless, deterministic, and worth
-// a large slice of file size on a gradient-rich painting like this one.
-const raw = Buffer.alloc(H * (1 + W * 3));
+// ---------------------------------------------------------------------------
+// Median-cut quantization to a <=256-colour palette + Floyd–Steinberg
+// dithering. The photographic composite would overflow the size cap as a
+// truecolour PNG; as a palette PNG it lands far under it. Everything is
+// deterministic: fixed histogram bins, fixed tie-breaking, fixed scan.
+// ---------------------------------------------------------------------------
+
+const hist = new Uint32Array(32768);
+for (let i = 0; i < W * H; i++) {
+  const r = img[i * 3] >> 3, g = img[i * 3 + 1] >> 3, b = img[i * 3 + 2] >> 3;
+  hist[(r << 10) | (g << 5) | b]++;
+}
+
+interface QBox { bins: number[]; count: number }
+function boxRange(bins: number[]): number[] {
+  let rmin = 31, gmin = 31, bmin = 31, rmax = 0, gmax = 0, bmax = 0;
+  for (const bi of bins) {
+    const r = (bi >> 10) & 31, g = (bi >> 5) & 31, b = bi & 31;
+    if (r < rmin) rmin = r; if (r > rmax) rmax = r;
+    if (g < gmin) gmin = g; if (g > gmax) gmax = g;
+    if (b < bmin) bmin = b; if (b > bmax) bmax = b;
+  }
+  return [rmax - rmin, gmax - gmin, bmax - bmin];
+}
+
+const palette: number[][] = (() => {
+  const all: number[] = [];
+  let total = 0;
+  for (let i = 0; i < 32768; i++) if (hist[i] > 0) { all.push(i); total += hist[i]; }
+  const boxes: QBox[] = [{ bins: all, count: total }];
+  while (boxes.length < 256) {
+    let bi = -1, bRange = -1, bCount = -1;
+    const ranges = boxes.map((b) => boxRange(b.bins));
+    for (let i = 0; i < boxes.length; i++) {
+      if (boxes[i].bins.length < 2) continue;
+      const rg = Math.max(ranges[i][0], ranges[i][1], ranges[i][2]);
+      if (rg === 0) continue;
+      if (rg > bRange || (rg === bRange && boxes[i].count > bCount)) {
+        bi = i; bRange = rg; bCount = boxes[i].count;
+      }
+    }
+    if (bi < 0) break;
+    const box = boxes[bi];
+    const rg = ranges[bi];
+    let ch = 0;
+    if (rg[1] > rg[ch]) ch = 1;
+    if (rg[2] > rg[ch]) ch = 2;
+    const shift = ch === 0 ? 10 : ch === 1 ? 5 : 0;
+    const sorted = [...box.bins].sort((a, b) => ((a >> shift) & 31) - ((b >> shift) & 31));
+    let acc = 0;
+    const half = box.count / 2;
+    let cut = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      acc += hist[sorted[i]];
+      if (acc >= half) { cut = i; break; }
+    }
+    if (cut >= sorted.length - 1) cut = sorted.length - 2;
+    const left = sorted.slice(0, cut + 1);
+    const right = sorted.slice(cut + 1);
+    const lc = left.reduce((s, x) => s + hist[x], 0);
+    boxes.splice(bi, 1, { bins: left, count: lc }, { bins: right, count: box.count - lc });
+  }
+  return boxes.map((b) => {
+    let r = 0, g = 0, bl = 0;
+    for (const bi of b.bins) {
+      const c = hist[bi];
+      r += (((bi >> 10) & 31) * 8 + 4) * c;
+      g += (((bi >> 5) & 31) * 8 + 4) * c;
+      bl += ((bi & 31) * 8 + 4) * c;
+    }
+    return [Math.round(r / b.count), Math.round(g / b.count), Math.round(bl / b.count)];
+  });
+})();
+
+// Nearest-palette LUT over the 15-bit colour space (luminance-weighted).
+const lut = new Uint8Array(32768);
+for (let i = 0; i < 32768; i++) {
+  const r = ((i >> 10) & 31) * 8 + 4, g = ((i >> 5) & 31) * 8 + 4, b = (i & 31) * 8 + 4;
+  let best = 0, bd = Infinity;
+  for (let p = 0; p < palette.length; p++) {
+    const dr = r - palette[p][0], dg = g - palette[p][1], db = b - palette[p][2];
+    const d = dr * dr * 3 + dg * dg * 6 + db * db;
+    if (d < bd) { bd = d; best = p; }
+  }
+  lut[i] = best;
+}
+
+// Floyd–Steinberg dithering onto the palette.
+const pidx = Buffer.alloc(W * H);
 {
-  const BPP = 3, RB = W * 3;
+  const errC = new Float32Array((W + 2) * 3);
+  const errN = new Float32Array((W + 2) * 3);
+  for (let y = 0; y < H; y++) {
+    errN.fill(0);
+    for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 3, ei = (x + 1) * 3;
+      let vr = img[o] + errC[ei];
+      let vg = img[o + 1] + errC[ei + 1];
+      let vb = img[o + 2] + errC[ei + 2];
+      vr = vr < 0 ? 0 : vr > 255 ? 255 : vr;
+      vg = vg < 0 ? 0 : vg > 255 ? 255 : vg;
+      vb = vb < 0 ? 0 : vb > 255 ? 255 : vb;
+      const bin = (((vr >> 3) & 31) << 10) | (((vg >> 3) & 31) << 5) | ((vb >> 3) & 31);
+      const p = lut[bin];
+      pidx[y * W + x] = p;
+      const er = vr - palette[p][0], eg = vg - palette[p][1], eb = vb - palette[p][2];
+      errC[ei + 3] += (er * 7) / 16; errC[ei + 4] += (eg * 7) / 16; errC[ei + 5] += (eb * 7) / 16;
+      errN[ei - 3] += (er * 3) / 16; errN[ei - 2] += (eg * 3) / 16; errN[ei - 1] += (eb * 3) / 16;
+      errN[ei] += (er * 5) / 16; errN[ei + 1] += (eg * 5) / 16; errN[ei + 2] += (eb * 5) / 16;
+      errN[ei + 3] += er / 16; errN[ei + 4] += eg / 16; errN[ei + 5] += eb / 16;
+    }
+    errC.set(errN);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Palette PNG encoding (colour type 3) with per-row adaptive filtering
+// (Sub/Up/Average/Paeth scored by absolute signed residuals), zlib level 9.
+// ---------------------------------------------------------------------------
+
+const raw = Buffer.alloc(H * (1 + W));
+{
+  const BPP = 1, RB = W;
   const cand = Buffer.alloc(RB);
   for (let y = 0; y < H; y++) {
-    const row = img.subarray(y * RB, (y + 1) * RB);
-    const prev = y > 0 ? img.subarray((y - 1) * RB, y * RB) : null;
+    const row = pidx.subarray(y * RB, (y + 1) * RB);
+    const prev = y > 0 ? pidx.subarray((y - 1) * RB, y * RB) : null;
     let bestType = 0, bestScore = Infinity, bestBuf: Buffer | null = null;
     for (let type = 1; type <= 4; type++) {
       let score = 0;
@@ -996,14 +958,22 @@ const ihdr = Buffer.alloc(13);
 ihdr.writeUInt32BE(W, 0);
 ihdr.writeUInt32BE(H, 4);
 ihdr[8] = 8;  // bit depth
-ihdr[9] = 2;  // colour type: truecolour RGB
+ihdr[9] = 3;  // colour type: indexed (palette)
 ihdr[10] = 0; // compression
 ihdr[11] = 0; // filter
 ihdr[12] = 0; // interlace
 
+const plte = Buffer.alloc(palette.length * 3);
+for (let i = 0; i < palette.length; i++) {
+  plte[i * 3] = palette[i][0];
+  plte[i * 3 + 1] = palette[i][1];
+  plte[i * 3 + 2] = palette[i][2];
+}
+
 const png = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   chunk("IHDR", ihdr),
+  chunk("PLTE", plte),
   chunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
   chunk("IEND", Buffer.alloc(0)),
 ]);
