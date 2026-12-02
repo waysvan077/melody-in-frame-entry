@@ -1,12 +1,14 @@
 // Melody in Frame — "Your Melody" presentation image for SYMPHONY Prelude.
 //
-// Renders a framed, engraved-style presentation of the entrant's personal
-// eight-note Prelude melody (Melody No. 855, Prelude Pass tokenId 855,
-// registered on BNB Chain by 0xb1Cdb5ADE4ae7687155A21bEFCc28b850f6E072F).
-// The melody is publicly derivable from the wallet address:
+// V3 — a flowing starry-night scene: the entrant's personal eight-note
+// Prelude melody (Melody No. 855, Prelude Pass tokenId 855, registered on
+// BNB Chain by 0xb1Cdb5ADE4ae7687155A21bEFCc28b850f6E072F) rides a golden
+// staff that sweeps upward across a deep-blue night sky, carried on
+// ribbons of blue and gold light, stars and sparkles. The melody is
+// publicly derivable from the wallet address:
 //   notes  D5 C4 A4 E4 E5 D5 G5 G4
 //   rhythm 0.5, 0.5, 1, 1, 1, 0.5, 1, 1 beats
-// and is drawn here at true diatonic pitch on a five-line staff.
+// and is drawn here at true diatonic pitch along the curved staff.
 //
 // Pure Node stdlib: a small software rasterizer (3x supersampled) plus a
 // minimal PNG encoder over node:zlib. No dependencies, no network, fully
@@ -31,7 +33,7 @@ type RGB = [number, number, number];
 
 const fb = new Float32Array(SW * SH * 3);
 
-let alphaScale = 1; // global opacity multiplier (watermark, shadows, rims)
+let alphaScale = 1; // global opacity multiplier (glows, decor, shadows)
 
 function blend(px: number, py: number, c: RGB, a: number): void {
   a *= alphaScale;
@@ -61,6 +63,21 @@ function disc(cx: number, cy: number, r: number, c: RGB): void {
     for (let x = x0; x <= x1; x++) {
       const d = Math.hypot(x - ccx, y - ccy);
       blend(x, y, c, clamp01(R - d + 0.5));
+    }
+  }
+}
+
+// Soft radial glow disc: alpha peaks at the centre, (1-d)^2 falloff.
+function softDisc(cx: number, cy: number, r: number, c: RGB, peak: number): void {
+  const x0 = Math.floor((cx - r) * SS - 1), x1 = Math.ceil((cx + r) * SS + 1);
+  const y0 = Math.floor((cy - r) * SS - 1), y1 = Math.ceil((cy + r) * SS + 1);
+  const ccx = cx * SS, ccy = cy * SS, R = r * SS;
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const d = Math.hypot(x - ccx, y - ccy) / R;
+      if (d >= 1) continue;
+      const f = 1 - d;
+      blend(x, y, c, peak * f * f);
     }
   }
 }
@@ -135,25 +152,6 @@ function fillPoly(pts: number[][], c: RGB): void {
   }
 }
 
-// Rounded rectangle: fill (a<1 blends) and/or border band.
-function roundRect(cx: number, cy: number, w: number, h: number, r: number,
-                   fill: RGB | null, fillA: number, border: RGB | null, bw: number): void {
-  const x0 = Math.floor((cx - w / 2 - bw) * SS - 1), x1 = Math.ceil((cx + w / 2 + bw) * SS + 1);
-  const y0 = Math.floor((cy - h / 2 - bw) * SS - 1), y1 = Math.ceil((cy + h / 2 + bw) * SS + 1);
-  const hw = (w / 2) * SS, hh = (h / 2) * SS, rr = r * SS, BW = bw * SS;
-  const ccx = cx * SS, ccy = cy * SS;
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const qx = Math.abs(x - ccx) - (hw - rr);
-      const qy = Math.abs(y - ccy) - (hh - rr);
-      const ax = Math.max(qx, 0), ay = Math.max(qy, 0);
-      const sd = Math.hypot(ax, ay) + Math.min(Math.max(qx, qy), 0) - rr;
-      if (fill) blend(x, y, fill, fillA * clamp01(0.5 - sd));
-      if (border) blend(x, y, border, clamp01(BW / 2 - Math.abs(sd) + 0.5));
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Vector stroke font (Hershey-style single-line glyphs)
 // Grid: x 0..10, cap height 14, x-height 10, descenders to -4. y grows up.
@@ -222,12 +220,12 @@ function textWidth(text: string, capH: number, lsPx: number): number {
   return w - lsPx;
 }
 
-// Draw text centered on cx, baseline at baseY (final px). weight in font units.
-function drawText(text: string, cx: number, baseY: number, capH: number, c: RGB,
-                  weight: number = 1.15, lsPx: number = 0, shear: number = 0): void {
+// Draw text with its left edge at x0, baseline at baseY (final px).
+function drawTextLeft(text: string, x0: number, baseY: number, capH: number, c: RGB,
+                      weight: number = 1.15, lsPx: number = 0, shear: number = 0): void {
   const s = capH / 14;
   const wPx = weight * s;
-  let x = cx - textWidth(text, capH, lsPx) / 2;
+  let x = x0;
   for (const ch of text) {
     const adv = (ch === " " ? ADV * 0.7 : ADV) * s + lsPx;
     if (ch !== " ") {
@@ -247,212 +245,240 @@ function drawText(text: string, cx: number, baseY: number, capH: number, c: RGB,
   }
 }
 
+// Draw text centered on cx, baseline at baseY (final px).
+function drawText(text: string, cx: number, baseY: number, capH: number, c: RGB,
+                  weight: number = 1.15, lsPx: number = 0, shear: number = 0): void {
+  drawTextLeft(text, cx - textWidth(text, capH, lsPx) / 2, baseY, capH, c, weight, lsPx, shear);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic RNG (mulberry32) — the star field is identical every run.
+// ---------------------------------------------------------------------------
+
+function mulberry32(seed: number): () => number {
+  let a = seed | 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Cubic bezier sampler + tangent.
+function cubic(p0: number[], p1: number[], p2: number[], p3: number[], n = 42): number[][] {
+  const pts: number[][] = [];
+  for (let k = 0; k <= n; k++) pts.push(cubicAt(p0, p1, p2, p3, k / n));
+  return pts;
+}
+function cubicAt(p0: number[], p1: number[], p2: number[], p3: number[], t: number): number[] {
+  const u = 1 - t;
+  return [
+    u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
+    u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
+  ];
+}
+function cubicTan(p0: number[], p1: number[], p2: number[], p3: number[], t: number): number[] {
+  const u = 1 - t;
+  const dx = 3 * u * u * (p1[0] - p0[0]) + 6 * u * t * (p2[0] - p1[0]) + 3 * t * t * (p3[0] - p2[0]);
+  const dy = 3 * u * u * (p1[1] - p0[1]) + 6 * u * t * (p2[1] - p1[1]) + 3 * t * t * (p3[1] - p2[1]);
+  const l = Math.hypot(dx, dy) || 1;
+  return [dx / l, dy / l];
+}
+
 // ---------------------------------------------------------------------------
 // Scene
 // ---------------------------------------------------------------------------
 
-const NAVY_TOP: RGB = [10, 17, 48];     // #0A1130
-const NAVY_BOT: RGB = [14, 27, 69];     // #0E1B45
 const GOLD: RGB = [216, 180, 90];
-const GOLD_HI: RGB = [235, 203, 122];
+const GOLD_HI: RGB = [255, 216, 120];
 const GOLD_DIM: RGB = [196, 178, 132];
 const IVORY: RGB = [244, 237, 218];
-const STAFF: RGB = [221, 210, 177];   // warm ivory with a faint gold tint
-const STEMC: RGB = [238, 226, 193];   // gold-tinted ivory for stems/beam/flag
-const PLAQUE: RGB = [21, 34, 88];
+const LINE: RGB = [232, 199, 110];    // staff lines: bright gold
+const STEMC: RGB = [240, 214, 150];   // stems / beam / flag
+const HEAD: RGB = [243, 199, 94];     // melody note heads
+const HEAD_HI: RGB = [255, 230, 158]; // lit inner head
 
-// Background: deep-navy radial glow — a soft halo of lighter blue centred
-// behind the title/staff area, fading to near-black navy at the corners
-// (vignette), over a whisper of the old vertical gradient.
-const GLOW_C: RGB = [24, 44, 112];      // halo centre, #16296B family
-const GLOW_E: RGB = [5, 8, 22];         // near-black navy corners
+// --- Background: deep navy-black gradient with a soft vignette -----------
 {
-  const ccx = 512, ccy = 472;
-  const maxD = Math.hypot(512, 1024 - ccy); // centre to a bottom corner
+  const TOP: RGB = [7, 11, 28], BOT: RGB = [3, 5, 15];
   for (let y = 0; y < SH; y++) {
     const fy = y / SS;
-    const vt = Math.pow(y / (SH - 1), 1.08);
-    const vr = NAVY_TOP[0] + (NAVY_BOT[0] - NAVY_TOP[0]) * vt;
-    const vg = NAVY_TOP[1] + (NAVY_BOT[1] - NAVY_TOP[1]) * vt;
-    const vb = NAVY_TOP[2] + (NAVY_BOT[2] - NAVY_TOP[2]) * vt;
+    const vt = Math.pow(y / (SH - 1), 1.1);
     for (let x = 0; x < SW; x++) {
-      const d = Math.hypot(x / SS - ccx, fy - ccy) / maxD;
-      const g = Math.pow(Math.max(0, 1 - d), 1.7);
+      const d = Math.hypot(x / SS - 512, fy - 512) / 724;
+      const vig = 1 - 0.28 * d * d;
       const i = (y * SW + x) * 3;
-      fb[i]     = (GLOW_E[0] + (GLOW_C[0] - GLOW_E[0]) * g) * 0.82 + vr * 0.18;
-      fb[i + 1] = (GLOW_E[1] + (GLOW_C[1] - GLOW_E[1]) * g) * 0.82 + vg * 0.18;
-      fb[i + 2] = (GLOW_E[2] + (GLOW_C[2] - GLOW_E[2]) * g) * 0.82 + vb * 0.18;
+      fb[i]     = (TOP[0] + (BOT[0] - TOP[0]) * vt) * vig;
+      fb[i + 1] = (TOP[1] + (BOT[1] - TOP[1]) * vt) * vig;
+      fb[i + 2] = (TOP[2] + (BOT[2] - TOP[2]) * vt) * vig;
     }
   }
 }
 
-// Cubic bezier sampler (for the watermark and ornaments).
-function cubic(p0: number[], p1: number[], p2: number[], p3: number[], n = 42): number[][] {
-  const pts: number[][] = [];
-  for (let k = 0; k <= n; k++) {
-    const t = k / n, u = 1 - t;
-    pts.push([
-      u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0],
-      u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1],
-    ]);
+// --- Nebula glow patches ---------------------------------------------------
+softDisc(240, 815, 330, [26, 60, 140], 0.20);
+softDisc(835, 195, 285, [30, 52, 132], 0.16);
+softDisc(560, 570, 370, [15, 33, 96], 0.13);
+softDisc(105, 175, 230, [18, 38, 105], 0.10);
+softDisc(950, 880, 260, [24, 44, 115], 0.12);
+
+// --- The staff curve (defined early: star placement avoids its band) -----
+const SC0 = [46, 642], SC1 = [350, 664], SC2 = [620, 420], SC3 = [978, 298];
+const STEP = 16; // px per diatonic step along the staff normal
+const staffAt = (t: number, d: number): number[] => {
+  const p = cubicAt(SC0, SC1, SC2, SC3, t);
+  const tg = cubicTan(SC0, SC1, SC2, SC3, t);
+  const off = (d - 6) * STEP;
+  return [p[0] + tg[1] * off, p[1] - tg[0] * off]; // normal (ty, -tx) points up
+};
+const staffCenterY = (x: number): number => {
+  let best = 0, bd = Infinity;
+  for (let k = 0; k <= 200; k++) {
+    const p = cubicAt(SC0, SC1, SC2, SC3, k / 200);
+    const dd = Math.abs(p[0] - x);
+    if (dd < bd) { bd = dd; best = p[1]; }
   }
-  return pts;
+  return best;
+};
+
+// --- Star field -------------------------------------------------------------
+const rand = mulberry32(855);
+const STAR_TINTS: RGB[] = [[255, 255, 255], [190, 215, 255], [255, 230, 170], [170, 235, 255]];
+for (let i = 0; i < 250; i++) {
+  const x = rand() * W, y = rand() * H;
+  const r = 0.7 + rand() * 1.3;
+  const c = STAR_TINTS[Math.floor(rand() * STAR_TINTS.length)];
+  let a = 0.25 + rand() * 0.6;
+  if (x < 810 && y < 355) a *= 0.5; // keep the title block calm
+  alphaScale = a;
+  disc(x, y, r, c);
+}
+alphaScale = 1;
+
+// Four-point starburst: two thin diamonds + a bright core + a soft halo.
+function starburst(cx: number, cy: number, r: number, c: RGB, a: number): void {
+  alphaScale = a * 0.22;
+  disc(cx, cy, r * 0.55, c);
+  alphaScale = a;
+  const wdt = r * 0.15;
+  fillPoly([[cx, cy - r], [cx + wdt, cy], [cx, cy + r], [cx - wdt, cy]], c);
+  fillPoly([[cx - r, cy], [cx, cy - wdt], [cx + r, cy], [cx, cy + wdt]], c);
+  alphaScale = Math.min(1, a + 0.25);
+  disc(cx, cy, r * 0.16, [255, 255, 255]);
+  alphaScale = 1;
+}
+{
+  let placed = 0, guard = 0;
+  while (placed < 12 && guard++ < 300) {
+    const x = 30 + rand() * (W - 60), y = 30 + rand() * (H - 60);
+    if (x < 820 && y < 360) continue;                    // title block
+    const cy = staffCenterY(x);
+    if (y > cy - 118 && y < cy + 215) continue;          // staff + name band
+    if (y > 925) continue;                               // footer
+    const c = STAR_TINTS[Math.floor(rand() * STAR_TINTS.length)];
+    starburst(x, y, 9 + rand() * 15, c, 0.5 + rand() * 0.4);
+    placed++;
+  }
 }
 
-// Faint treble-clef watermark behind the staff — atmosphere only, kept
-// inside the staff band so it never touches the title, plaque or names.
-alphaScale = 0.045;
-{
-  const clef: number[][] = [
-    ...cubic([512, 696], [470, 668], [472, 624], [500, 600]),
-    ...cubic([500, 600], [548, 566], [584, 560], [580, 524]),
-    ...cubic([580, 524], [576, 492], [524, 478], [494, 496]),
-    ...cubic([494, 496], [462, 514], [472, 556], [506, 568]),
-    ...cubic([506, 568], [548, 574], [552, 530], [536, 486]),
-    ...cubic([536, 486], [528, 462], [540, 452], [556, 458]),
-  ];
-  polyline(clef, 10, [158, 178, 226]);
-  // Spiral heart of the clef, a second pass for body.
+// --- Ribbons of light --------------------------------------------------------
+// Layered translucent bezier strokes: wide faint washes under a bright core.
+function ribbon(p0: number[], p1: number[], p2: number[], p3: number[],
+                layers: [number, number, RGB][]): void {
+  const pts = cubic(p0, p1, p2, p3, 110);
+  for (const [w, a, c] of layers) {
+    alphaScale = a;
+    polyline(pts, w, c);
+  }
+  alphaScale = 1;
+  // Stardust sprinkled along the ribbon's path.
+  for (let i = 0; i < 42; i++) {
+    const p = cubicAt(p0, p1, p2, p3, rand());
+    alphaScale = 0.14 + rand() * 0.3;
+    disc(p[0] + (rand() - 0.5) * 46, p[1] + (rand() - 0.5) * 46, 0.9 + rand() * 1.5,
+         [210, 228, 255]);
+  }
+  alphaScale = 1;
+}
+// Blue ribbon: sweeps from the lower left, rising behind the staff to the
+// upper right — routed low through the middle so it stays clear of the
+// note-name band hanging under the staff.
+ribbon([-60, 850], [250, 1020], [715, 300], [1084, 330], [
+  [52, 0.045, [70, 130, 240]],
+  [34, 0.06, [80, 150, 255]],
+  [18, 0.09, [110, 180, 255]],
+  [7, 0.16, [165, 212, 255]],
+]);
+// Gold ribbon: drifts along the bottom and curls up the right side.
+ribbon([-60, 1010], [380, 760], [700, 1084], [1084, 560], [
+  [44, 0.04, [200, 150, 60]],
+  [26, 0.055, [220, 175, 80]],
+  [13, 0.08, [240, 200, 110]],
+  [5, 0.14, [255, 226, 150]],
+]);
+
+// --- Decorative mini notes (smaller and dimmer than the melody) -------------
+function miniNote(x: number, y: number, s: number, a: number): void {
+  alphaScale = a;
+  ellipse(x, y, 15 * s, 10.5 * s, -18, GOLD);
+  seg(x + 13.5 * s, y - 2 * s, x + 13.5 * s, y - 66 * s, 3 * s, GOLD);
+  alphaScale = 1;
+}
+miniNote(648, 88, 0.62, 0.55);
+miniNote(752, 58, 0.48, 0.42);
+miniNote(520, 96, 0.44, 0.38);
+miniNote(185, 872, 0.56, 0.5);
+miniNote(300, 918, 0.5, 0.42);
+miniNote(770, 898, 0.6, 0.5);
+miniNote(892, 782, 0.55, 0.5);
+
+// --- Treble clefs -------------------------------------------------------------
+// One elegant clef shape (bezier body + spiral heart), drawn at any
+// centre/scale via an affine map of its local coordinates.
+function drawClef(cx: number, cy: number, s: number, c: RGB, a: number): void {
+  const M = (p: number[]): number[] => [cx + p[0] * s, cy + p[1] * s];
+  const body: number[][] = [
+    ...cubic([-11, 122], [-53, 94], [-51, 50], [-23, 26], 26),
+    ...cubic([-23, 26], [25, -8], [61, -14], [57, -50], 26),
+    ...cubic([57, -50], [53, -82], [1, -96], [-29, -78], 26),
+    ...cubic([-29, -78], [-61, -60], [-51, -18], [-17, -6], 26),
+    ...cubic([-17, -6], [25, 0], [29, -44], [13, -88], 26),
+    ...cubic([13, -88], [5, -112], [17, -122], [33, -116], 26),
+  ].map(M);
   const spiral: number[][] = [];
   for (let k = 0; k <= 90; k++) {
     const t = k / 90, ang = t * Math.PI * 3.4 + 0.6, r = 58 * (1 - t) + 6;
-    spiral.push([516 + Math.cos(ang) * r, 588 + Math.sin(ang) * r * 0.92]);
+    spiral.push(M([-7 + Math.cos(ang) * r, 14 + Math.sin(ang) * r * 0.92]));
   }
-  polyline(spiral, 8, [158, 178, 226]);
-}
-alphaScale = 1;
-
-// Gold double-rule frame + a thin inner hairline.
-for (const [inset, wdt] of [[34, 3], [45, 1.4]] as const) {
-  const a = inset, b = W - inset;
-  seg(a, a, b, a, wdt, GOLD);
-  seg(b, a, b, b, wdt, GOLD);
-  seg(b, b, a, b, wdt, GOLD);
-  seg(a, b, a, a, wdt, GOLD);
-}
-alphaScale = 0.65;
-{
-  const a = 58, b = W - 58;
-  seg(a, a, b, a, 0.9, GOLD);
-  seg(b, a, b, b, 0.9, GOLD);
-  seg(b, b, a, b, 0.9, GOLD);
-  seg(a, b, a, a, 0.9, GOLD);
-}
-alphaScale = 1;
-
-// Ornate corner flourishes: a small scroll spiral + quarter arc + diamond,
-// the same at all four corners (mirrored), tucked inside the frame.
-function cornerFlourish(ox: number, oy: number, mx: number, my: number): void {
-  const P = (dx: number, dy: number): number[] => [ox + mx * dx, oy + my * dy];
-  // Spiral scroll.
-  const sp: number[][] = [];
-  for (let k = 0; k <= 64; k++) {
-    const t = k / 64, ang = t * Math.PI * 3.6 + 2.2, r = 25 * (1 - t) + 3.5;
-    const q = P(38 + Math.cos(ang) * r, 38 + Math.sin(ang) * r);
-    sp.push(q);
-  }
-  polyline(sp, 2.1, GOLD);
-  // Quarter arc sweeping from the spiral toward the corner.
-  const arc: number[][] = [];
-  for (let k = 0; k <= 30; k++) {
-    const t = k / 30, ang = t * Math.PI * 0.52;
-    arc.push(P(14 + Math.sin(ang) * 44, 14 + (1 - Math.cos(ang)) * 44));
-  }
-  polyline(arc, 1.5, GOLD);
-  // Small diamond at the corner point + a dot on each arm.
-  const c = P(16, 16);
-  fillPoly([[c[0], c[1] - 6], [c[0] + 6, c[1]], [c[0], c[1] + 6], [c[0] - 6, c[1]]], GOLD);
-  const d1 = P(66, 16), d2 = P(16, 66);
-  disc(d1[0], d1[1], 2.6, GOLD);
-  disc(d2[0], d2[1], 2.6, GOLD);
-}
-cornerFlourish(0, 0, 1, 1);
-cornerFlourish(W, 0, -1, 1);
-cornerFlourish(0, H, 1, -1);
-cornerFlourish(W, H, -1, -1);
-
-// Header.
-drawText("SYMPHONY", 512, 118, 42, GOLD, 1.1, 16);
-drawText("Your Melody", 512, 240, 96, IVORY, 1.3);
-
-// Divider: two gold rules with a centre diamond.
-seg(302, 280, 472, 280, 2, GOLD);
-seg(552, 280, 722, 280, 2, GOLD);
-fillPoly([[512, 270], [522, 280], [512, 290], [502, 280]], GOLD);
-
-// Melody number plaque: a filled gold-gradient metal plate with a bevelled
-// top highlight and a deep-gold rim; the number sits on it in deep navy.
-function goldGrad(t: number): RGB {
-  const stops: [number, RGB][] = [
-    [0, [244, 221, 141]], [0.45, [227, 191, 100]], [1, [170, 126, 49]],
-  ];
-  for (let i = 0; i + 1 < stops.length; i++) {
-    const [t0, c0] = stops[i], [t1, c1] = stops[i + 1];
-    if (t <= t1 || i === stops.length - 2) {
-      const u = Math.min(1, Math.max(0, (t - t0) / (t1 - t0)));
-      return [c0[0] + (c1[0] - c0[0]) * u, c0[1] + (c1[1] - c0[1]) * u, c0[2] + (c1[2] - c0[2]) * u];
-    }
-  }
-  return stops[stops.length - 1][1];
-}
-
-function plaqueGradient(cx: number, cy: number, w: number, h: number, r: number): void {
-  // Soft drop shadow first.
-  alphaScale = 0.4;
-  roundRect(cx, cy + 8, w, h, r, [2, 4, 12], 1, null, 0);
-  alphaScale = 1;
-  const x0 = Math.floor((cx - w / 2) * SS - 1), x1 = Math.ceil((cx + w / 2) * SS + 1);
-  const y0 = Math.floor((cy - h / 2) * SS - 1), y1 = Math.ceil((cy + h / 2) * SS + 1);
-  const hw = (w / 2) * SS, hh = (h / 2) * SS, rr = r * SS;
-  const ccx = cx * SS, ccy = cy * SS;
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
-      const qx = Math.abs(x - ccx) - (hw - rr);
-      const qy = Math.abs(y - ccy) - (hh - rr);
-      const ax = Math.max(qx, 0), ay = Math.max(qy, 0);
-      const sd = Math.hypot(ax, ay) + Math.min(Math.max(qx, qy), 0) - rr;
-      if (sd >= 0.5) continue;
-      const t = (y / SS - (cy - h / 2)) / h;
-      const col = goldGrad(t);
-      // Bevel: brighten near the top edge, deepen near the bottom edge.
-      const topD = (y / SS - (cy - h / 2));
-      const botD = (cy + h / 2) - y / SS;
-      let boost = 0;
-      if (topD < 15) boost += (1 - topD / 15) * 26;
-      if (botD < 12) boost -= (1 - botD / 12) * 26;
-      blend(x, y, [col[0] + boost, col[1] + boost, col[2] + boost * 0.7], clamp01(0.5 - sd));
-    }
-  }
-  // Deep-gold rim + a bright hairline just inside the top edge.
-  roundRect(cx, cy, w, h, r, null, 0, [146, 108, 42], 2.6);
-  alphaScale = 0.75;
-  seg(cx - w / 2 + 30, cy - h / 2 + 8, cx + w / 2 - 30, cy - h / 2 + 8, 1.8, [255, 240, 178]);
+  alphaScale = a;
+  polyline(body, 9 * s, c);
+  polyline(spiral, 7 * s, c);
   alphaScale = 1;
 }
+drawClef(858, 148, 0.62, GOLD, 0.4);   // the larger one, upper right
+drawClef(880, 878, 0.4, GOLD, 0.26);   // a smaller echo, lower right
 
-plaqueGradient(512, 362, 720, 124, 16);
-drawText("Melody No. 855", 512, 384, 60, [10, 17, 48], 1.55);
-
-// Staff geometry. Diatonic index d: C4=0 .. A5=12. Staff lines at d=2,4,6,8,10.
-const STEP = 21;                    // px per diatonic step (half space)
-const yOf = (d: number): number => 716 - STEP * d;
-const STAFF_L = 96, STAFF_R = 928;
+// --- The main staff: five gold lines on the sweeping curve -------------------
 for (const d of [2, 4, 6, 8, 10]) {
-  seg(STAFF_L, yOf(d), STAFF_R, yOf(d), 2.6, STAFF);
+  const pts: number[][] = [];
+  for (let k = 0; k <= 140; k++) pts.push(staffAt(k / 140, d));
+  alphaScale = 0.3;
+  polyline(pts, 5.5, [198, 158, 68]);   // glow pass
+  alphaScale = 1;
+  polyline(pts, 2.4, LINE);           // crisp core
 }
-// Barlines: single at left, thin+thick at right.
-seg(STAFF_L, yOf(10), STAFF_L, yOf(2), 4, STAFF);
-seg(STAFF_R - 9, yOf(10), STAFF_R - 9, yOf(2), 2.6, STAFF);
-seg(STAFF_R - 2, yOf(10), STAFF_R - 2, yOf(2), 6.5, STAFF);
-
-// Evident-care annotation above the staff's right end: small, gold, italic.
+// Barlines: single at the start, thin + thick at the end (along the normal).
 {
-  const label = "Rhapsody No. 1 · Season 1";
-  const lw = textWidth(label, 20, 0);
-  drawText(label, STAFF_R - lw / 2, 464, 20, GOLD, 1.1, 0, 0.22);
+  const a = staffAt(0, 2), b = staffAt(0, 10);
+  seg(a[0], a[1], b[0], b[1], 3.6, LINE);
+  const tg = cubicTan(SC0, SC1, SC2, SC3, 1);
+  const a2 = staffAt(1, 2), b2 = staffAt(1, 10);
+  seg(a2[0] - tg[0] * 8, a2[1] - tg[1] * 8, b2[0] - tg[0] * 8, b2[1] - tg[1] * 8, 2.4, LINE);
+  seg(a2[0], a2[1], b2[0], b2[1], 6.5, LINE);
 }
 
-// The melody: name, diatonic index, beats.
+// --- The melody on the curved staff -------------------------------------------
 const NOTES: { name: string; d: number; beats: number }[] = [
   { name: "D5", d: 8, beats: 0.5 },
   { name: "C4", d: 0, beats: 0.5 },
@@ -463,46 +489,66 @@ const NOTES: { name: string; d: number; beats: number }[] = [
   { name: "G5", d: 11, beats: 1 },
   { name: "G4", d: 4, beats: 1 },
 ];
-const noteX = (i: number): number => 176 + i * 96;
+const noteT = (i: number): number => 0.06 + i * (0.88 / 7);
 const HEAD_RX = 17, HEAD_RY = 12;
-const STEM_LEN = 118, STEM_OFF = 15.5;
-
-// Ledger line for C4 (d=0 sits two steps below the bottom line).
-seg(noteX(1) - 30, yOf(0), noteX(1) + 30, yOf(0), 3.4, STAFF);
-
-// Stems. The beamed eighth pair (notes 1-2) shares stems-up despite the
-// high D5: C4 is farther from the middle line, so the pair beams stem-up.
-// The pair's beam sits at a fixed height with a modest slant (an octave
-// of slant across the pair would read as a stray slash, not a beam), so
-// the two stems run to the beam instead of the standard length.
-const BEAM_Y1 = 428, BEAM_Y2 = 446, BEAM_T = 14;
+const STEM_OFF = 15.5, STEM_LEN = 112;
 const stemUp = [true, true, true, true, false, false, false, true];
-const stemBotY: number[] = [];   // for stem-down notes: y of stem end
+
+const heads: number[][] = [];
+const tans: number[][] = [];
+const nors: number[][] = [];
 for (let i = 0; i < NOTES.length; i++) {
-  const x = noteX(i), y = yOf(NOTES[i].d);
-  if (stemUp[i]) {
-    const sx = x + STEM_OFF;
-    const top = i === 0 ? BEAM_Y1 + BEAM_T : i === 1 ? BEAM_Y2 + BEAM_T : y - STEM_LEN;
-    seg(sx, y - 2, sx, top, 3.4, STEMC);
+  const t = noteT(i);
+  heads.push(staffAt(t, NOTES[i].d));
+  const tg = cubicTan(SC0, SC1, SC2, SC3, t);
+  tans.push(tg);
+  nors.push([tg[1], -tg[0]]);
+}
+
+// Ledger line through C4 (note 2, d=0 — two steps below the bottom line).
+{
+  const h = heads[1], tg = tans[1];
+  seg(h[0] - tg[0] * 30, h[1] - tg[1] * 30, h[0] + tg[0] * 30, h[1] + tg[1] * 30, 3.4, LINE);
+}
+
+// Stems (the beamed pair's stems run to the beam, computed below).
+const beamTop: number[][] = [];
+for (let i = 0; i < NOTES.length; i++) {
+  const h = heads[i], tg = tans[i], n = nors[i];
+  if (i < 2) {
+    const L = 108 + (NOTES[0].d - NOTES[i].d) * STEP;
+    const top = [h[0] + tg[0] * STEM_OFF + n[0] * L, h[1] + tg[1] * STEM_OFF + n[1] * L];
+    beamTop.push(top);
+    seg(h[0] + tg[0] * STEM_OFF, h[1] + tg[1] * STEM_OFF, top[0], top[1], 3.4, STEMC);
+  } else if (stemUp[i]) {
+    seg(h[0] + tg[0] * STEM_OFF, h[1] + tg[1] * STEM_OFF,
+        h[0] + tg[0] * STEM_OFF + n[0] * STEM_LEN, h[1] + tg[1] * STEM_OFF + n[1] * STEM_LEN,
+        3.4, STEMC);
   } else {
-    const sx = x - STEM_OFF;
-    stemBotY[i] = y + STEM_LEN;
-    seg(sx, y + 2, sx, stemBotY[i], 3.4, STEMC);
+    seg(h[0] - tg[0] * STEM_OFF, h[1] - tg[1] * STEM_OFF,
+        h[0] - tg[0] * STEM_OFF - n[0] * STEM_LEN, h[1] - tg[1] * STEM_OFF - n[1] * STEM_LEN,
+        3.4, STEMC);
   }
 }
 
-// Beam joining the eighth pair (notes 1-2).
+// Beam joining the eighth pair (notes 1-2), following the curve.
 {
-  const x1 = noteX(0) + STEM_OFF, x2 = noteX(1) + STEM_OFF;
-  fillPoly([[x1 - 1.7, BEAM_Y1], [x2 + 1.7, BEAM_Y2],
-            [x2 + 1.7, BEAM_Y2 + BEAM_T], [x1 - 1.7, BEAM_Y1 + BEAM_T]], STEMC);
+  const [t0, t1] = beamTop;
+  const n0 = nors[0], n1 = nors[1];
+  fillPoly([t0, t1,
+            [t1[0] - n1[0] * 13, t1[1] - n1[1] * 13],
+            [t0[0] - n0[0] * 13, t0[1] - n0[1] * 13]], STEMC);
 }
 
-// Flag on note 6 (D5, flagged eighth, stem down): stamped discs along a curve.
+// Flag on note 6 (D5, flagged eighth, stem down): stamped discs along a
+// curve curling from the stem's end back up along the tangent.
 {
-  const sx = noteX(5) - STEM_OFF;
-  const yEnd = stemBotY[5];
-  const p0 = [sx, yEnd], p1 = [sx + 27, yEnd - 38], p2 = [sx + 12, yEnd - 70];
+  const i = 5, h = heads[i], tg = tans[i], n = nors[i];
+  const ex = h[0] - tg[0] * STEM_OFF - n[0] * STEM_LEN;
+  const ey = h[1] - tg[1] * STEM_OFF - n[1] * STEM_LEN;
+  const p0 = [ex, ey];
+  const p1 = [ex + tg[0] * 27 + n[0] * 38, ey + tg[1] * 27 + n[1] * 38];
+  const p2 = [ex + tg[0] * 12 + n[0] * 70, ey + tg[1] * 12 + n[1] * 70];
   const N = 34;
   for (let k = 0; k <= N; k++) {
     const t = k / N;
@@ -512,47 +558,70 @@ for (let i = 0; i < NOTES.length; i++) {
   }
 }
 
-// Note heads: a soft drop shadow, the ivory head, then a subtle gold rim
-// light along the upper edge.
-alphaScale = 0.4;
+// Note heads: a soft gold halo, the head, a lit inner core, a rim of light.
 for (let i = 0; i < NOTES.length; i++) {
-  ellipse(noteX(i) + 5, yOf(NOTES[i].d) + 6, HEAD_RX, HEAD_RY, -18, [2, 4, 12]);
+  const h = heads[i];
+  const ang = (Math.atan2(tans[i][1], tans[i][0]) * 180) / Math.PI - 15;
+  alphaScale = 0.1;
+  ellipse(h[0], h[1], HEAD_RX + 14, HEAD_RY + 11, ang, [255, 205, 95]);
+  alphaScale = 0.16;
+  ellipse(h[0], h[1], HEAD_RX + 8, HEAD_RY + 6, ang, [255, 205, 95]);
+  alphaScale = 1;
+  ellipse(h[0], h[1], HEAD_RX, HEAD_RY, ang, HEAD);
+  alphaScale = 0.85;
+  ellipse(h[0] - 3, h[1] - 3, HEAD_RX * 0.62, HEAD_RY * 0.6, ang, HEAD_HI);
+  alphaScale = 1;
 }
+
+// Tiny sparkles tucked beside a few note heads.
+starburst(heads[0][0] + 30, heads[0][1] - 34, 11, GOLD_HI, 0.75);
+starburst(heads[4][0] - 38, heads[4][1] - 30, 10, [190, 225, 255], 0.7);
+starburst(heads[6][0] + 26, heads[6][1] - 32, 12, GOLD_HI, 0.75);
+
+// Note names directly beneath each note (horizontal), with the beat value
+// in small gold under each name.
+for (let i = 0; i < NOTES.length; i++) {
+  const cx = heads[i][0];
+  const baseY = cubicAt(SC0, SC1, SC2, SC3, noteT(i))[1] + 162;
+  // A soft dark halo behind the words keeps them crisp over the ribbons.
+  softDisc(cx, baseY + 2, 58, [2, 4, 10], 0.45);
+  drawText(NOTES[i].name, cx, baseY, 38, IVORY, 1.25);
+  alphaScale = 0.9;
+  drawText(NOTES[i].beats === 0.5 ? "0.5" : "1", cx, baseY + 38, 19, GOLD, 1.15);
+  alphaScale = 1;
+}
+
+// --- Title block (calm upper-left) --------------------------------------------
+const TX = 68;
+drawTextLeft("SYMPHONY", TX, 104, 33, GOLD, 1.1, 15);
+// "Your Melody": a whisper of cool glow behind the crisp ivory core.
+alphaScale = 0.12;
+drawTextLeft("Your Melody", TX, 208, 78, [200, 215, 255], 2.6);
 alphaScale = 1;
-for (let i = 0; i < NOTES.length; i++) {
-  ellipse(noteX(i), yOf(NOTES[i].d), HEAD_RX, HEAD_RY, -18, IVORY);
-}
-alphaScale = 0.5;
-for (let i = 0; i < NOTES.length; i++) {
-  const cx = noteX(i), cy = yOf(NOTES[i].d);
-  const arc: number[][] = [];
-  for (let k = 0; k <= 20; k++) {
-    const th = Math.PI * (1.04 + 0.92 * (k / 20));
-    arc.push([cx + (HEAD_RX - 2.2) * Math.cos(th), cy + (HEAD_RY - 2.2) * Math.sin(th)]);
-  }
-  polyline(arc, 2.1, GOLD_HI);
-}
+drawTextLeft("Your Melody", TX, 208, 78, IVORY, 1.35);
+// "Melody No. 855": the biggest gold element — soft halo, crisp core.
+alphaScale = 0.13;
+drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 3.4);
+alphaScale = 0.2;
+drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 2.2);
 alphaScale = 1;
-
-// Note names beneath the staff, aligned under each head.
-for (let i = 0; i < NOTES.length; i++) {
-  drawText(NOTES[i].name, noteX(i), 786, 40, IVORY, 1.2);
+drawTextLeft("Melody No. 855", TX, 316, 57, GOLD_HI, 1.45);
+// A thin gold flourish underline, rising gently like the staff.
+{
+  const w = textWidth("Melody No. 855", 57, 0);
+  const fl = cubic([TX + 2, 338], [TX + w * 0.35, 340], [TX + w * 0.7, 333], [TX + w * 0.94, 328], 40);
+  polyline(fl, 2.2, GOLD);
+  const e = fl[fl.length - 1];
+  fillPoly([[e[0] + 12, e[1] - 5], [e[0] + 17, e[1]], [e[0] + 12, e[1] + 5], [e[0] + 7, e[1]]], GOLD);
 }
 
-// Beat value under each note name, small gold — the rhythm, made visible.
-alphaScale = 0.9;
-for (let i = 0; i < NOTES.length; i++) {
-  drawText(NOTES[i].beats === 0.5 ? "0.5" : "1", noteX(i), 826, 20, GOLD, 1.15);
-}
+// --- Footer ---------------------------------------------------------------------
+alphaScale = 0.8;
+seg(392, 918, 492, 918, 1.6, GOLD_DIM);
+seg(532, 918, 632, 918, 1.6, GOLD_DIM);
+fillPoly([[512, 911], [519, 918], [512, 925], [505, 918]], GOLD_DIM);
 alphaScale = 1;
-
-// Footer divider: two short rules with a centre diamond.
-seg(392, 884, 492, 884, 1.6, GOLD_DIM);
-seg(532, 884, 632, 884, 1.6, GOLD_DIM);
-fillPoly([[512, 877], [519, 884], [512, 891], [505, 884]], GOLD_DIM);
-
-// Footer.
-drawText("Prelude Pass No. 855 · 0xb1Cd…072F · BNB Chain", 512, 946, 21, GOLD_DIM, 1.05);
+drawText("Prelude Pass No. 855 · 0xb1Cd…072F · BNB Chain", 512, 964, 20, GOLD_DIM, 1.05);
 
 // ---------------------------------------------------------------------------
 // Downscale 3x3 and encode PNG (deterministic: fixed filter, zlib level 9)
