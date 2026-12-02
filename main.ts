@@ -292,7 +292,7 @@ drawText("Melody No. 855", 512, 380, 56, GOLD_HI, 1.3);
 
 // Staff geometry. Diatonic index d: C4=0 .. A5=12. Staff lines at d=2,4,6,8,10.
 const STEP = 17;                    // px per diatonic step (half space)
-const yOf = (d: number): number => 682 - STEP * d;
+const yOf = (d: number): number => 706 - STEP * d;
 const STAFF_L = 118, STAFF_R = 906;
 for (const d of [2, 4, 6, 8, 10]) {
   seg(STAFF_L, yOf(d), STAFF_R, yOf(d), 2.6, STAFF);
@@ -322,15 +322,18 @@ seg(noteX(1) - 27, yOf(0), noteX(1) + 27, yOf(0), 3.2, STAFF);
 
 // Stems. The beamed eighth pair (notes 1-2) shares stems-up despite the
 // high D5: C4 is farther from the middle line, so the pair beams stem-up.
+// The pair's beam sits at a fixed height with a modest slant (an octave
+// of slant across the pair would read as a stray slash, not a beam), so
+// the two stems run to the beam instead of the standard length.
+const BEAM_Y1 = 444, BEAM_Y2 = 462, BEAM_T = 13;
 const stemUp = [true, true, true, true, false, false, false, true];
-const stemTopY: number[] = [];   // for stem-up notes: y of stem end
 const stemBotY: number[] = [];   // for stem-down notes: y of stem end
 for (let i = 0; i < NOTES.length; i++) {
   const x = noteX(i), y = yOf(NOTES[i].d);
   if (stemUp[i]) {
     const sx = x + STEM_OFF;
-    stemTopY[i] = y - STEM_LEN;
-    seg(sx, y - 2, sx, stemTopY[i], 3.4, IVORY);
+    const top = i === 0 ? BEAM_Y1 + BEAM_T : i === 1 ? BEAM_Y2 + BEAM_T : y - STEM_LEN;
+    seg(sx, y - 2, sx, top, 3.4, IVORY);
   } else {
     const sx = x - STEM_OFF;
     stemBotY[i] = y + STEM_LEN;
@@ -338,28 +341,24 @@ for (let i = 0; i < NOTES.length; i++) {
   }
 }
 
-// Beam joining the eighth pair (notes 1-2), slanted with the pitch fall.
+// Beam joining the eighth pair (notes 1-2).
 {
   const x1 = noteX(0) + STEM_OFF, x2 = noteX(1) + STEM_OFF;
-  const y1 = stemTopY[0] - 4, y2 = stemTopY[1] - 4;
-  // Extend both stems to meet the beam.
-  seg(x1, yOf(NOTES[0].d) - 2, x1, y1 + 6, 3.4, IVORY);
-  seg(x2, yOf(NOTES[1].d) - 2, x2, y2 + 6, 3.4, IVORY);
-  const T = 13; // beam thickness
-  fillPoly([[x1 - 1.7, y1], [x2 + 1.7, y2], [x2 + 1.7, y2 + T], [x1 - 1.7, y1 + T]], IVORY);
+  fillPoly([[x1 - 1.7, BEAM_Y1], [x2 + 1.7, BEAM_Y2],
+            [x2 + 1.7, BEAM_Y2 + BEAM_T], [x1 - 1.7, BEAM_Y1 + BEAM_T]], IVORY);
 }
 
 // Flag on note 6 (D5, flagged eighth, stem down): stamped discs along a curve.
 {
   const sx = noteX(5) - STEM_OFF;
   const yEnd = stemBotY[5];
-  const p0 = [sx, yEnd], p1 = [sx + 36, yEnd - 34], p2 = [sx + 14, yEnd - 64];
-  const N = 26;
+  const p0 = [sx, yEnd], p1 = [sx + 27, yEnd - 38], p2 = [sx + 12, yEnd - 70];
+  const N = 34;
   for (let k = 0; k <= N; k++) {
     const t = k / N;
     const mx = (1 - t) * (1 - t) * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0];
     const my = (1 - t) * (1 - t) * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1];
-    disc(mx, my, 7.5 * (1 - t) + 1.8, IVORY);
+    disc(mx, my, 5.8 * (1 - t) + 1.4, IVORY);
   }
 }
 
@@ -370,7 +369,7 @@ for (let i = 0; i < NOTES.length; i++) {
 
 // Note names beneath the staff, aligned under each head.
 for (let i = 0; i < NOTES.length; i++) {
-  drawText(NOTES[i].name, noteX(i), 756, 38, IVORY, 1.2);
+  drawText(NOTES[i].name, noteX(i), 782, 38, IVORY, 1.2);
 }
 
 // Footer.
