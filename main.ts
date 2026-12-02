@@ -1,5 +1,8 @@
 // Melody in Frame — "Your Melody" presentation image for SYMPHONY Prelude.
 //
+// V4 — the V3 scene re-rendered painterly: a fractal-noise nebula,
+// a low-res additive light layer for real bloom, glitter dust, radially
+// shaded note heads and a grain finish — same composition, soft light.
 // V3 — a flowing starry-night scene: the entrant's personal eight-note
 // Prelude melody (Melody No. 855, Prelude Pass tokenId 855, registered on
 // BNB Chain by 0xb1Cdb5ADE4ae7687155A21bEFCc28b850f6E072F) rides a golden
@@ -125,6 +128,40 @@ function ellipse(cx: number, cy: number, rx: number, ry: number, angDeg: number,
       const v = (-dx * sa + dy * ca) / RY;
       const q = Math.sqrt(u * u + v * v);
       blend(x, y, c, clamp01((1 - q) * minR + 0.5));
+    }
+  }
+}
+
+// Filled rotated ellipse with radial shading: a bright warm core (offset
+// toward the light, upper-left) deepening smoothly to a darker rim —
+// the painterly replacement for flat gold fills.
+function ellipseShade(cx: number, cy: number, rx: number, ry: number, angDeg: number,
+                      core: RGB, rim: RGB): void {
+  const ang = (angDeg * Math.PI) / 180;
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  const R = Math.max(rx, ry);
+  const x0 = Math.floor((cx - R) * SS - 1), x1 = Math.ceil((cx + R) * SS + 1);
+  const y0 = Math.floor((cy - R) * SS - 1), y1 = Math.ceil((cy + R) * SS + 1);
+  const ccx = cx * SS, ccy = cy * SS;
+  const RX = rx * SS, RY = ry * SS;
+  const minR = Math.min(RX, RY);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const dx = x - ccx, dy = y - ccy;
+      const u = (dx * ca + dy * sa) / RX;
+      const v = (-dx * sa + dy * ca) / RY;
+      const q = Math.sqrt(u * u + v * v);
+      if (q > 1.15) continue;
+      // Shading radius measured from a centre pulled toward the light.
+      const su = u + 0.30, sv = v + 0.34;
+      const sq = Math.sqrt(su * su + sv * sv);
+      let t = clamp01((sq - 0.12) / 1.08);
+      t = t * t * (3 - 2 * t); // smoothstep
+      blend(x, y, [
+        core[0] + (rim[0] - core[0]) * t,
+        core[1] + (rim[1] - core[1]) * t,
+        core[2] + (rim[2] - core[2]) * t,
+      ], clamp01((1 - q) * minR + 0.5));
     }
   }
 }
@@ -287,6 +324,151 @@ function cubicTan(p0: number[], p1: number[], p2: number[], p3: number[], t: num
 }
 
 // ---------------------------------------------------------------------------
+// Light layer — a low-res ADDITIVE buffer. Glow sources (ribbons, staff,
+// note halos, title bloom, sparkles) are painted into it at 256x256; at
+// composite time it is upscaled bilinearly and added over the base. The
+// upscale IS the blur, so every light in the scene diffuses softly with
+// no hard edge — the core of the painterly look.
+// ---------------------------------------------------------------------------
+
+const LW = 256, LH = 256;
+const lb = new Float32Array(LW * LH * 3);
+const LSCALE = LW / W;
+
+function lAdd(x: number, y: number, c: RGB, a: number): void {
+  if (x < 0 || y < 0 || x >= LW || y >= LH) return;
+  const i = (y * LW + x) * 3;
+  lb[i] += c[0] * a;
+  lb[i + 1] += c[1] * a;
+  lb[i + 2] += c[2] * a;
+}
+
+// Soft radial light disc (final-image coords), additive, (1-d)^2 falloff.
+function lSoftDisc(cx: number, cy: number, r: number, c: RGB, peak: number): void {
+  const ccx = cx * LSCALE, ccy = cy * LSCALE, R = Math.max(1, r * LSCALE);
+  const x0 = Math.max(0, Math.floor(ccx - R - 1)), x1 = Math.min(LW - 1, Math.ceil(ccx + R + 1));
+  const y0 = Math.max(0, Math.floor(ccy - R - 1)), y1 = Math.min(LH - 1, Math.ceil(ccy + R + 1));
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const d = Math.hypot(x - ccx, y - ccy) / R;
+      if (d >= 1) continue;
+      const f = 1 - d;
+      lAdd(x, y, c, peak * f * f);
+    }
+  }
+}
+
+// Soft thick segment (final-image coords), additive, quadratic falloff.
+function lSeg(x1: number, y1: number, x2: number, y2: number, w: number,
+              c: RGB, strength: number): void {
+  const ax = x1 * LSCALE, ay = y1 * LSCALE, bx = x2 * LSCALE, by = y2 * LSCALE;
+  const R = Math.max(0.75, (w / 2) * LSCALE);
+  const x0 = Math.max(0, Math.floor(Math.min(ax, bx) - R - 1)), x1b = Math.min(LW - 1, Math.ceil(Math.max(ax, bx) + R + 1));
+  const y0 = Math.max(0, Math.floor(Math.min(ay, by) - R - 1)), y1b = Math.min(LH - 1, Math.ceil(Math.max(ay, by) + R + 1));
+  const dx = bx - ax, dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  for (let y = y0; y <= y1b; y++) {
+    for (let x = x0; x <= x1b; x++) {
+      let t = len2 === 0 ? 0 : ((x - ax) * dx + (y - ay) * dy) / len2;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const d = Math.hypot(x - (ax + t * dx), y - (ay + t * dy)) / R;
+      if (d >= 1) continue;
+      const f = 1 - d;
+      lAdd(x, y, c, strength * f * f);
+    }
+  }
+}
+
+function lPolyline(pts: number[][], w: number, c: RGB, strength: number): void {
+  for (let i = 0; i + 1 < pts.length; i++) {
+    lSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w, c, strength);
+  }
+}
+
+// Bilinear sample of the light layer at final-image coords.
+function sampleLight(x: number, y: number): RGB {
+  const fx = x * LSCALE - 0.5, fy = y * LSCALE - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const tx = fx - x0, ty = fy - y0;
+  const at = (xx: number, yy: number, k: number): number =>
+    lb[(Math.min(LH - 1, Math.max(0, yy)) * LW + Math.min(LW - 1, Math.max(0, xx))) * 3 + k];
+  const out: RGB = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    out[k] = at(x0, y0, k) * (1 - tx) * (1 - ty) + at(x0 + 1, y0, k) * tx * (1 - ty) +
+             at(x0, y0 + 1, k) * (1 - tx) * ty + at(x0 + 1, y0 + 1, k) * tx * ty;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Fractal value noise — seeded, baked once into a 256x256 texture
+// (4 octaves of value noise, smoothstep-interpolated) and sampled
+// bilinearly. Textured cosmic clouds at negligible render cost.
+// ---------------------------------------------------------------------------
+
+const NW = 256;
+const noiseTex = new Float32Array(NW * NW);
+{
+  const nrand = mulberry32(20261202);
+  const grids: { g: Float32Array; n: number }[] = [];
+  for (const n of [8, 16, 32, 64]) {
+    const g = new Float32Array((n + 1) * (n + 1));
+    for (let i = 0; i < g.length; i++) g[i] = nrand();
+    grids.push({ g, n });
+  }
+  const sampleGrid = (g: Float32Array, n: number, u: number, v: number): number => {
+    const x = u * n, y = v * n;
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    const fx = x - x0, fy = y - y0;
+    const sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const idx = (xx: number, yy: number): number => g[yy * (n + 1) + xx];
+    return idx(x0, y0) * (1 - sx) * (1 - sy) + idx(x0 + 1, y0) * sx * (1 - sy) +
+           idx(x0, y0 + 1) * (1 - sx) * sy + idx(x0 + 1, y0 + 1) * sx * sy;
+  };
+  const amps = [0.52, 0.28, 0.13, 0.05];
+  for (let y = 0; y < NW; y++) {
+    for (let x = 0; x < NW; x++) {
+      let v = 0;
+      for (let o = 0; o < grids.length; o++) {
+        v += amps[o] * sampleGrid(grids[o].g, grids[o].n, x / NW, y / NW);
+      }
+      noiseTex[y * NW + x] = v;
+    }
+  }
+}
+
+// Bilinear sample of the noise texture; x,y in final-image coords, the
+// texture spans the frame once.
+function sampleNoise(x: number, y: number): number {
+  const fx = (x / W) * NW - 0.5, fy = (y / H) * NW - 0.5;
+  const x0 = Math.floor(fx), y0 = Math.floor(fy);
+  const tx = fx - x0, ty = fy - y0;
+  const at = (xx: number, yy: number): number =>
+    noiseTex[Math.min(NW - 1, Math.max(0, yy)) * NW + Math.min(NW - 1, Math.max(0, xx))];
+  return at(x0, y0) * (1 - tx) * (1 - ty) + at(x0 + 1, y0) * tx * (1 - ty) +
+         at(x0, y0 + 1) * (1 - tx) * ty + at(x0 + 1, y0 + 1) * tx * ty;
+}
+
+// Deterministic per-pixel hash for the finishing grain.
+function hash2(x: number, y: number): number {
+  let h = (x * 374761393 + y * 668265263) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+// Polyline whose stroke width tapers linearly from w0 to w1.
+function taperedPolyline(pts: number[][], w0: number, w1: number, c: RGB): void {
+  const n = pts.length - 1;
+  for (let i = 0; i < n; i++) {
+    seg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w0 + (w1 - w0) * (i / n), c);
+  }
+}
+
+function shifted(pts: number[][], dy: number): number[][] {
+  return pts.map((p) => [p[0], p[1] + dy]);
+}
+
+// ---------------------------------------------------------------------------
 // Scene
 // ---------------------------------------------------------------------------
 
@@ -299,29 +481,73 @@ const STEMC: RGB = [240, 214, 150];   // stems / beam / flag
 const HEAD: RGB = [243, 199, 94];     // melody note heads
 const HEAD_HI: RGB = [255, 230, 158]; // lit inner head
 
-// --- Background: deep navy-black gradient with a soft vignette -----------
+// --- Background: deep navy-black gradient, a fractal-noise nebula -------
+// The nebula is baked once at final resolution (cloud density from the
+// fbm field, hue drifting between deep blue, teal and violet on a second,
+// larger-scale sample of the same field), then blitted to the
+// supersampled framebuffer — textured cosmic clouds, not flat fills.
 {
   const TOP: RGB = [7, 11, 28], BOT: RGB = [3, 5, 15];
-  for (let y = 0; y < SH; y++) {
-    const fy = y / SS;
-    const vt = Math.pow(y / (SH - 1), 1.1);
-    for (let x = 0; x < SW; x++) {
-      const d = Math.hypot(x / SS - 512, fy - 512) / 724;
+  const TINT_A: RGB = [26, 64, 150];  // deep blue cloud
+  const TINT_B: RGB = [14, 92, 118];  // teal
+  const TINT_C: RGB = [72, 42, 128];  // violet
+  // Baked at half resolution and upscaled bilinearly into the
+  // framebuffer: softer clouds, and far kinder to the PNG size cap.
+  const NB = 512;
+  const neb = new Float32Array(NB * NB * 3);
+  for (let y = 0; y < NB; y++) {
+    const fy = y * (H / NB);
+    const vt = Math.pow(fy / (H - 1), 1.1);
+    for (let x = 0; x < NB; x++) {
+      const fx = x * (W / NB);
+      const d = Math.hypot(fx - 512, fy - 512) / 724;
       const vig = 1 - 0.28 * d * d;
-      const i = (y * SW + x) * 3;
-      fb[i]     = (TOP[0] + (BOT[0] - TOP[0]) * vt) * vig;
-      fb[i + 1] = (TOP[1] + (BOT[1] - TOP[1]) * vt) * vig;
-      fb[i + 2] = (TOP[2] + (BOT[2] - TOP[2]) * vt) * vig;
+      let r = TOP[0] + (BOT[0] - TOP[0]) * vt;
+      let g = TOP[1] + (BOT[1] - TOP[1]) * vt;
+      let b = TOP[2] + (BOT[2] - TOP[2]) * vt;
+      const n1 = sampleNoise(fx, fy);
+      const n2 = sampleNoise(fx * 0.5 + 256, fy * 0.5 + 256);
+      const cloud = Math.max(0, n1 - 0.36) * 1.8;
+      const hue = clamp01((n2 - 0.30) * 2.0);
+      let tr = TINT_A[0] + (TINT_B[0] - TINT_A[0]) * hue;
+      let tg = TINT_A[1] + (TINT_B[1] - TINT_A[1]) * hue;
+      let tb = TINT_A[2] + (TINT_B[2] - TINT_A[2]) * hue;
+      const vio = clamp01((n1 - 0.52) * 2.4) * 0.45;
+      tr += (TINT_C[0] - tr) * vio;
+      tg += (TINT_C[1] - tg) * vio;
+      tb += (TINT_C[2] - tb) * vio;
+      const cs = cloud * 0.52;
+      r += tr * cs; g += tg * cs; b += tb * cs;
+      const i = (y * NB + x) * 3;
+      neb[i] = r * vig; neb[i + 1] = g * vig; neb[i + 2] = b * vig;
+    }
+  }
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const gx = (x / W) * NB - 0.5, gy = (y / H) * NB - 0.5;
+      const x0 = Math.floor(gx), y0 = Math.floor(gy);
+      const tx = gx - x0, ty = gy - y0;
+      const at = (xx: number, yy: number, k: number): number =>
+        neb[(Math.min(NB - 1, Math.max(0, yy)) * NB + Math.min(NB - 1, Math.max(0, xx))) * 3 + k];
+      for (let dy = 0; dy < SS; dy++) {
+        for (let dx = 0; dx < SS; dx++) {
+          const i = ((y * SS + dy) * SW + (x * SS + dx)) * 3;
+          for (let k = 0; k < 3; k++) {
+            fb[i + k] = at(x0, y0, k) * (1 - tx) * (1 - ty) + at(x0 + 1, y0, k) * tx * (1 - ty) +
+                        at(x0, y0 + 1, k) * (1 - tx) * ty + at(x0 + 1, y0 + 1, k) * tx * ty;
+          }
+        }
+      }
     }
   }
 }
 
 // --- Nebula glow patches ---------------------------------------------------
-softDisc(240, 815, 330, [26, 60, 140], 0.20);
-softDisc(835, 195, 285, [30, 52, 132], 0.16);
-softDisc(560, 570, 370, [15, 33, 96], 0.13);
-softDisc(105, 175, 230, [18, 38, 105], 0.10);
-softDisc(950, 880, 260, [24, 44, 115], 0.12);
+softDisc(240, 815, 330, [26, 60, 140], 0.15);
+softDisc(835, 195, 285, [30, 52, 132], 0.12);
+softDisc(560, 570, 370, [15, 33, 96], 0.10);
+softDisc(105, 175, 230, [18, 38, 105], 0.08);
+softDisc(950, 880, 260, [24, 44, 115], 0.09);
 
 // --- The staff curve (defined early: star placement avoids its band) -----
 const SC0 = [46, 642], SC1 = [350, 664], SC2 = [620, 420], SC3 = [978, 298];
@@ -358,6 +584,7 @@ alphaScale = 1;
 
 // Four-point starburst: two thin diamonds + a bright core + a soft halo.
 function starburst(cx: number, cy: number, r: number, c: RGB, a: number): void {
+  lSoftDisc(cx, cy, r * 2.4, c, 0.30 * a); // diffused halo in the light layer
   alphaScale = a * 0.22;
   disc(cx, cy, r * 0.55, c);
   alphaScale = a;
@@ -387,6 +614,11 @@ function starburst(cx: number, cy: number, r: number, c: RGB, a: number): void {
 function ribbon(p0: number[], p1: number[], p2: number[], p3: number[],
                 layers: [number, number, RGB][]): void {
   const pts = cubic(p0, p1, p2, p3, 110);
+  // Painterly bloom: the ribbon radiates into the light layer, wide and
+  // soft, so its light spills and diffuses instead of ending at an edge.
+  const glowC = layers[layers.length - 1][2];
+  lPolyline(pts, 120, glowC, 0.05);
+  lPolyline(pts, 52, glowC, 0.085);
   for (const [w, a, c] of layers) {
     alphaScale = a;
     polyline(pts, w, c);
@@ -400,6 +632,17 @@ function ribbon(p0: number[], p1: number[], p2: number[], p3: number[],
          [210, 228, 255]);
   }
   alphaScale = 1;
+  // Glitter dust: hundreds of tiny soft specks hugging the ribbon — the
+  // reference's sparkle texture. Most live in the base as faint radial
+  // specks; a few feed the light layer so they bloom.
+  const GLIT: RGB[] = [[255, 226, 150], [170, 235, 255], [255, 255, 255], [255, 205, 110]];
+  for (let i = 0; i < 110; i++) {
+    const p = cubicAt(p0, p1, p2, p3, rand());
+    const gx = p[0] + (rand() - 0.5) * 64, gy = p[1] + (rand() - 0.5) * 64;
+    const c = GLIT[Math.floor(rand() * GLIT.length)];
+    softDisc(gx, gy, 1.1 + rand() * 2.1, c, 0.10 + rand() * 0.26);
+    if (i % 5 === 0) lSoftDisc(gx, gy, 7 + rand() * 8, c, 0.16);
+  }
 }
 // Blue ribbon: sweeps from the lower left, rising behind the staff to the
 // upper right — routed low through the middle so it stays clear of the
@@ -420,6 +663,7 @@ ribbon([-60, 1010], [380, 760], [700, 1084], [1084, 560], [
 
 // --- Decorative mini notes (smaller and dimmer than the melody) -------------
 function miniNote(x: number, y: number, s: number, a: number): void {
+  lSoftDisc(x + 6 * s, y - 28 * s, 54 * s, GOLD, 0.10 * a);
   alphaScale = a;
   ellipse(x, y, 15 * s, 10.5 * s, -18, GOLD);
   seg(x + 13.5 * s, y - 2 * s, x + 13.5 * s, y - 66 * s, 3 * s, GOLD);
@@ -451,6 +695,7 @@ function drawClef(cx: number, cy: number, s: number, c: RGB, a: number): void {
     const t = k / 90, ang = t * Math.PI * 3.4 + 0.6, r = 58 * (1 - t) + 6;
     spiral.push(M([-7 + Math.cos(ang) * r, 14 + Math.sin(ang) * r * 0.92]));
   }
+  lSoftDisc(cx, cy, 155 * s, c, 0.15 * a);
   alphaScale = a;
   polyline(body, 9 * s, c);
   polyline(spiral, 7 * s, c);
@@ -463,10 +708,24 @@ drawClef(880, 878, 0.4, GOLD, 0.26);   // a smaller echo, lower right
 for (const d of [2, 4, 6, 8, 10]) {
   const pts: number[][] = [];
   for (let k = 0; k <= 140; k++) pts.push(staffAt(k / 140, d));
-  alphaScale = 0.3;
-  polyline(pts, 5.5, [198, 158, 68]);   // glow pass
-  alphaScale = 1;
-  polyline(pts, 2.4, LINE);           // crisp core
+  lPolyline(pts, 30, [255, 196, 92], 0.11);  // bloom into the light layer
+  // Shaded, tapering core: a deeper pass low, a bright pass high, and a
+  // thin hot centre — a lit wire of gold rather than a flat stripe.
+  taperedPolyline(shifted(pts, 1.2), 3.4, 2.6, [172, 130, 52]);
+  taperedPolyline(shifted(pts, -0.7), 2.6, 2.0, LINE);
+  taperedPolyline(pts, 1.1, 0.9, [255, 226, 150]);
+}
+// Glitter dust drifting around the staff band.
+{
+  const GLIT: RGB[] = [[255, 226, 150], [170, 235, 255], [255, 255, 255], [255, 205, 110]];
+  for (let i = 0; i < 120; i++) {
+    const t = rand();
+    const p = staffAt(t, 6 + (rand() - 0.5) * 11);
+    const gx = p[0] + (rand() - 0.5) * 30, gy = p[1] + (rand() - 0.5) * 30;
+    const c = GLIT[Math.floor(rand() * GLIT.length)];
+    softDisc(gx, gy, 1.0 + rand() * 2.0, c, 0.09 + rand() * 0.24);
+    if (i % 6 === 0) lSoftDisc(gx, gy, 6 + rand() * 8, c, 0.15);
+  }
 }
 // Barlines: single at the start, thin + thick at the end (along the normal).
 {
@@ -558,18 +817,19 @@ for (let i = 0; i < NOTES.length; i++) {
   }
 }
 
-// Note heads: a soft gold halo, the head, a lit inner core, a rim of light.
+// Note heads: a bloom halo in the light layer, a soft drop shadow, then
+// the head itself shaded radially — bright warm core to a deep gold rim —
+// with a tiny specular kiss. Painterly forms, not flat gold discs.
 for (let i = 0; i < NOTES.length; i++) {
   const h = heads[i];
   const ang = (Math.atan2(tans[i][1], tans[i][0]) * 180) / Math.PI - 15;
-  alphaScale = 0.1;
-  ellipse(h[0], h[1], HEAD_RX + 14, HEAD_RY + 11, ang, [255, 205, 95]);
-  alphaScale = 0.16;
-  ellipse(h[0], h[1], HEAD_RX + 8, HEAD_RY + 6, ang, [255, 205, 95]);
+  lSoftDisc(h[0], h[1], 48, [255, 190, 80], 0.50);
+  alphaScale = 0.30;
+  ellipse(h[0] + 5, h[1] + 7, HEAD_RX, HEAD_RY, ang, [0, 0, 0]);
   alphaScale = 1;
-  ellipse(h[0], h[1], HEAD_RX, HEAD_RY, ang, HEAD);
-  alphaScale = 0.85;
-  ellipse(h[0] - 3, h[1] - 3, HEAD_RX * 0.62, HEAD_RY * 0.6, ang, HEAD_HI);
+  ellipseShade(h[0], h[1], HEAD_RX, HEAD_RY, ang, HEAD_HI, [198, 130, 34]);
+  alphaScale = 0.75;
+  disc(h[0] - 5, h[1] - 5, 3.1, [255, 246, 214]);
   alphaScale = 1;
 }
 
@@ -593,6 +853,11 @@ for (let i = 0; i < NOTES.length; i++) {
 
 // --- Title block (calm upper-left) --------------------------------------------
 const TX = 68;
+// Bloom behind the title block lives in the light layer — the letter
+// cores drawn below stay perfectly crisp.
+lSoftDisc(TX + 215, 185, 205, [150, 175, 255], 0.09);
+lSoftDisc(TX + 195, 298, 195, [255, 196, 92], 0.20);
+lSoftDisc(TX + 195, 298, 95, [255, 205, 100], 0.22);
 drawTextLeft("SYMPHONY", TX, 104, 33, GOLD, 1.1, 15);
 // "Your Melody": a whisper of cool glow behind the crisp ivory core.
 alphaScale = 0.12;
@@ -627,10 +892,9 @@ drawText("Prelude Pass No. 855 · 0xb1Cd…072F · BNB Chain", 512, 964, 20, GOL
 // Downscale 3x3 and encode PNG (deterministic: fixed filter, zlib level 9)
 // ---------------------------------------------------------------------------
 
-const raw = Buffer.alloc(H * (1 + W * 3));
+const img = Buffer.alloc(H * W * 3);
 for (let y = 0; y < H; y++) {
-  const rowOff = y * (1 + W * 3);
-  raw[rowOff] = 0;
+  const rowOff = y * W * 3;
   for (let x = 0; x < W; x++) {
     let r = 0, g = 0, b = 0;
     for (let dy = 0; dy < SS; dy++) {
@@ -639,10 +903,67 @@ for (let y = 0; y < H; y++) {
         r += fb[i]; g += fb[i + 1]; b += fb[i + 2];
       }
     }
-    const o = rowOff + 1 + x * 3;
-    raw[o] = Math.min(255, Math.round(r / (SS * SS)));
-    raw[o + 1] = Math.min(255, Math.round(g / (SS * SS)));
-    raw[o + 2] = Math.min(255, Math.round(b / (SS * SS)));
+    r /= SS * SS; g /= SS * SS; b /= SS * SS;
+    // Additive bloom: the upscaled light layer pours soft, diffused
+    // light over the base — no hard glow edges anywhere.
+    const li = sampleLight(x, y);
+    r += li[0] * 0.85; g += li[1] * 0.85; b += li[2] * 0.85;
+    // Gentle final vignette.
+    const d = Math.hypot(x - 512, y - 512) / 724;
+    const vig = 1 - 0.13 * d * d;
+    r *= vig; g *= vig; b *= vig;
+    // Posterize a hair (3-level steps): invisible on this dark, grainy
+    // finish, but it keeps the PNG comfortably under its size cap.
+    r = Math.round(r / 3) * 3; g = Math.round(g / 3) * 3; b = Math.round(b / 3) * 3;
+    // A whisper of deterministic fine grain to break digital flatness.
+    // (Kept very fine: coarse grain makes the PNG balloon past its cap.)
+    const gr = (hash2(x, y) - 0.5) * 1.8;
+    r += gr; g += gr; b += gr;
+    const o = rowOff + x * 3;
+    img[o] = Math.min(255, Math.max(0, Math.round(r)));
+    img[o + 1] = Math.min(255, Math.max(0, Math.round(g)));
+    img[o + 2] = Math.min(255, Math.max(0, Math.round(b)));
+  }
+}
+
+// Per-row adaptive PNG filtering (Sub/Up/Average/Paeth, scored by the
+// sum of absolute signed residuals): lossless, deterministic, and worth
+// a large slice of file size on a gradient-rich painting like this one.
+const raw = Buffer.alloc(H * (1 + W * 3));
+{
+  const BPP = 3, RB = W * 3;
+  const cand = Buffer.alloc(RB);
+  for (let y = 0; y < H; y++) {
+    const row = img.subarray(y * RB, (y + 1) * RB);
+    const prev = y > 0 ? img.subarray((y - 1) * RB, y * RB) : null;
+    let bestType = 0, bestScore = Infinity, bestBuf: Buffer | null = null;
+    for (let type = 1; type <= 4; type++) {
+      let score = 0;
+      for (let i = 0; i < RB; i++) {
+        const a = i >= BPP ? row[i - BPP] : 0;
+        const b = prev ? prev[i] : 0;
+        const c = prev && i >= BPP ? prev[i - BPP] : 0;
+        let pred = 0;
+        if (type === 1) pred = a;
+        else if (type === 2) pred = b;
+        else if (type === 3) pred = (a + b) >> 1;
+        else {
+          const p = a + b - c;
+          const pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+          pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        }
+        const v = (row[i] - pred) & 0xff;
+        cand[i] = v;
+        score += v < 128 ? v : 256 - v;
+      }
+      if (score < bestScore) {
+        bestScore = score; bestType = type;
+        bestBuf = Buffer.from(cand);
+      }
+    }
+    const o = y * (1 + RB);
+    raw[o] = bestType;
+    bestBuf!.copy(raw, o + 1);
   }
 }
 
